@@ -25,11 +25,11 @@ driver:
 
 sidecar:
   image:
-    repository: registry.k8s.io/sig-storage/objectstorage-sidecar
-    tag: v0.2.2
+    repository: gcr.io/k8s-staging-sig-storage/objectstorage-sidecar
+    tag: v20261214-controllerv0.2.0-rc1-397-g07d69f3
     pullPolicy: IfNotPresent
   # Extra arguments for the objectstorage-sidecar container.
-  # Example: ["--v=5"] for verbose logging
+  # Example: ["--zap-log-level=debug"]
   extraArgs: []
   # Resource requests/limits for the sidecar container.
   # Default is empty (BestEffort QoS). Recommended to set for production:
@@ -82,13 +82,17 @@ bucketClass:
   create: true
   name: ""
   deletionPolicy: Delete
-  parameters: {}
+  parameters: {}  # This driver does not support class parameters.
 
 bucketAccessClass:
   create: true
   name: ""
   authenticationType: Key
-  parameters: {}
+  multiBucketAccess: MultipleBuckets
+  # Optional lists of forbidden modes under objectData, objectMetadata, or bucketMetadata.
+  # Example: {objectData: [WriteOnly, ReadWrite]}
+  disallowedBucketAccessModes: {}
+  parameters: {}  # This driver does not support class parameters.
 
 podSecurityContext:
   runAsNonRoot: true

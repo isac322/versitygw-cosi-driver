@@ -1,17 +1,18 @@
 package versitygw
 
 import (
+	"context"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	smithy "github.com/aws/smithy-go"
 	"github.com/stretchr/testify/require"
 	"github.com/versity/versitygw/auth"
 )
@@ -51,6 +52,9 @@ func TestCreateBucketRegionRequest(t *testing.T) {
 		wantBody       bool
 		wantConstraint string
 	}{
+		{
+			name: "empty_region_omits_location_constraint",
+		},
 		{
 			name:     "us-east-1_omits_location_constraint",
 			region:   "us-east-1",
@@ -104,300 +108,236 @@ func TestNewClientWithRegion_TrimsTrailingSlash(t *testing.T) {
 	require.Equal(t, "http://localhost:7071", c.adminEndpoint)
 }
 
-func TestPolicyPrincipalUnmarshalJSON(t *testing.T) {
+func TestBucketErrorMapping(t *testing.T) {
 	t.Parallel()
 
+	const bucket = "test-bucket"
 	tests := []struct {
 		name    string
-		input   string
-		want    policyPrincipal
+		call    func(*Client, context.Context, string) error
+		status  int
+		code    string
+		want    error
 		wantErr bool
 	}{
-		{
-			name:  "array_single",
-			input: `{"AWS": ["user1"]}`,
-			want:  policyPrincipal{"AWS": {"user1"}},
-		},
-		{
-			name:  "array_multiple",
-			input: `{"AWS": ["user1", "user2", "user3"]}`,
-			want:  policyPrincipal{"AWS": {"user1", "user2", "user3"}},
-		},
-		{
-			name:  "string_single",
-			input: `{"AWS": "user1"}`,
-			want:  policyPrincipal{"AWS": {"user1"}},
-		},
-		{
-			name:  "string_arn",
-			input: `{"AWS": "arn:aws:iam::123456789012:user/Alice"}`,
-			want:  policyPrincipal{"AWS": {"arn:aws:iam::123456789012:user/Alice"}},
-		},
-		{
-			name:  "multiple_types_array",
-			input: `{"AWS": ["user1"], "Service": ["s3.amazonaws.com"]}`,
-			want:  policyPrincipal{"AWS": {"user1"}, "Service": {"s3.amazonaws.com"}},
-		},
-		{
-			name:  "multiple_types_string",
-			input: `{"AWS": "user1", "Service": "s3.amazonaws.com"}`,
-			want:  policyPrincipal{"AWS": {"user1"}, "Service": {"s3.amazonaws.com"}},
-		},
-		{
-			name:  "empty_object",
-			input: `{}`,
-			want:  policyPrincipal{},
-		},
-		{
-			name:  "empty_array",
-			input: `{"AWS": []}`,
-			want:  policyPrincipal{"AWS": {}},
-		},
-		{
-			name:    "plain_string",
-			input:   `"*"`,
-			wantErr: true,
-		},
-		{
-			name:    "number",
-			input:   `123`,
-			wantErr: true,
-		},
-		{
-			name:    "array_of_numbers",
-			input:   `[1, 2, 3]`,
-			wantErr: true,
-		},
-		{
-			name:    "nested_object",
-			input:   `{"AWS": {"nested": "value"}}`,
-			wantErr: true,
-		},
+		{name: "create_owned", call: (*Client).CreateBucket, status: http.StatusConflict, code: "BucketAlreadyOwnedByYou"},
+		{name: "create_foreign", call: (*Client).CreateBucket, status: http.StatusConflict, code: "BucketAlreadyExists", want: ErrBucketAlreadyExists},
+		{name: "create_invalid", call: (*Client).CreateBucket, status: http.StatusBadRequest, code: "InvalidBucketName", wantErr: true},
+		{name: "head_missing", call: (*Client).HeadBucket, status: http.StatusNotFound, want: ErrNoSuchBucket},
+		{name: "head_forbidden", call: (*Client).HeadBucket, status: http.StatusForbidden, wantErr: true},
+		{name: "delete_missing", call: (*Client).DeleteBucket, status: http.StatusNotFound, code: "NoSuchBucket"},
+		{name: "delete_nonempty", call: (*Client).DeleteBucket, status: http.StatusConflict, code: "BucketNotEmpty", want: ErrBucketNotEmpty},
+		{name: "delete_owner_mismatch", call: (*Client).DeleteBucket, status: http.StatusForbidden, code: "AccessDenied", want: ErrBucketOwnerMismatch},
+		{name: "delete_bare_403", call: (*Client).DeleteBucket, status: http.StatusForbidden, want: ErrBucketOwnerMismatch},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			var p policyPrincipal
-			err := json.Unmarshal([]byte(tt.input), &p)
-			if tt.wantErr {
-				require.Error(t, err)
-				return
+			wantOwner := ""
+			if strings.HasPrefix(tt.name, "delete_") {
+				wantOwner = "test-admin"
 			}
-			require.NoError(t, err)
-			require.Equal(t, tt.want, p)
+			owners := make(chan string, 1)
+			c := newTestS3Client(t, func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case owners <- r.Header.Get("X-Amz-Expected-Bucket-Owner"):
+				default:
+				}
+				writeS3Error(w, tt.status, tt.code, tt.code)
+			})
+
+			err := tt.call(c, t.Context(), bucket)
+			switch {
+			case tt.want != nil:
+				require.ErrorIs(t, err, tt.want)
+			case tt.wantErr:
+				require.Error(t, err)
+				require.NotErrorIs(t, err, ErrNoSuchBucket)
+				require.NotErrorIs(t, err, ErrBucketAlreadyExists)
+				if tt.code != "" {
+					var apiErr smithy.APIError
+					require.ErrorAs(t, err, &apiErr)
+					require.Equal(t, tt.code, apiErr.ErrorCode())
+				}
+			default:
+				require.NoError(t, err)
+			}
+			require.Len(t, owners, 1)
+			require.Equal(t, wantOwner, <-owners)
 		})
 	}
 }
 
-func TestPolicyPrincipalMarshalJSON(t *testing.T) {
+func TestStatementSID(t *testing.T) {
 	t.Parallel()
 
-	p := policyPrincipal{"AWS": {"user1", "user2"}}
-	data, err := json.Marshal(p)
-	require.NoError(t, err)
-
-	var roundtrip policyPrincipal
-	err = json.Unmarshal(data, &roundtrip)
-	require.NoError(t, err)
-	require.Equal(t, p, roundtrip)
+	require.Equal(t, "cosibaAz09", StatementSID("ba-A.z_0/9 ñ中🙂"))
+	require.Equal(t, "cosi", StatementSID("+- /"))
 }
 
-func TestBucketPolicyStmtRoundtrip(t *testing.T) {
+func TestSetAccessStatementPreservesPolicy(t *testing.T) {
 	t.Parallel()
 
-	stmt := BucketPolicyStmt{
-		Effect:    "Allow",
-		Principal: policyPrincipal{"AWS": {"user1", "user2"}},
-		Action:    "s3:*",
-		Resource:  []string{"arn:aws:s3:::bucket", "arn:aws:s3:::bucket/*"},
-	}
-
-	data, err := json.Marshal(stmt)
-	require.NoError(t, err)
-
-	var decoded BucketPolicyStmt
-	err = json.Unmarshal(data, &decoded)
-	require.NoError(t, err)
-	require.Equal(t, stmt, decoded)
-}
-
-func TestBucketPolicyStmtUnmarshalSinglePrincipal(t *testing.T) {
-	t.Parallel()
-
-	// S3 may return a single principal as a string instead of an array
-	input := `{"Effect":"Allow","Principal":{"AWS":"user1"},"Action":"s3:*","Resource":["arn:aws:s3:::bucket"]}`
-
-	var stmt BucketPolicyStmt
-	err := json.Unmarshal([]byte(input), &stmt)
-	require.NoError(t, err)
-	require.Equal(t, policyPrincipal{"AWS": {"user1"}}, stmt.Principal)
-}
-
-// TestBucketPolicyConstruction tests policy construction logic.
-func TestBucketPolicyConstruction(t *testing.T) {
-	t.Parallel()
-
-	// Helper: build a new bucket policy as PutBucketPolicy does for a new bucket.
-	newBucketPolicy := func(bucket, principal string) *BucketPolicy {
-		return &BucketPolicy{
-			Version: "2012-10-17",
-			Statement: []BucketPolicyStmt{
-				{
-					Effect:    "Allow",
-					Principal: policyPrincipal{"AWS": {principal}},
-					Action:    "s3:*",
-					Resource: []string{
-						"arn:aws:s3:::" + bucket,
-						fmt.Sprintf("arn:aws:s3:::%s/*", bucket),
-					},
-				},
-			},
+	const (
+		bucket    = "test-bucket"
+		principal = "ba-alice"
+		before    = "{\n \"\\u0049d\" : \"ops <team>\", \"Version\" : \"2012-10-17\", \"Statement\" : "
+		after     = ",\n \"Extensions\" : { \"weight\" : 1e+04, \"unicode\" : \"\\u0041\" }\n}"
+		foreign   = `{ "Sid" : "operator", "Effect" : "Allow", "Principal" : {"AWS":"ba-alice"}, "Action" : "s3:ListBucket", "Resource" : "arn:aws:s3:::test-bucket", "Condition" : { "StringLike" : { "s3:prefix" : "team/<raw>/*" } } }`
+		old       = `{"Sid":"cosibaalice","Effect":"Allow","Principal":{"AWS":["ba-alice"]},"Action":["s3:GetObject"],"Resource":["arn:aws:s3:::test-bucket/*"]}`
+		other     = `{"sid":"cosibaalice", "Effect":"Deny","Principal":"*","Action":"s3:DeleteObject","Resource":"arn:aws:s3:::test-bucket/*"}`
+	)
+	initial := before + "[" + foreign + "," + old + "," + other + "," + old + "]" + after
+	puts := make(chan string, 1)
+	c := newTestS3Client(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			_, _ = io.WriteString(w, initial)
+		case http.MethodPut:
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			puts <- string(body)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
 		}
+	})
+
+	require.NoError(t, c.SetAccessStatement(t.Context(), bucket, principal, []string{"s3:PutObject"}, []string{"arn:aws:s3:::test-bucket/*"}))
+	require.Len(t, puts, 1)
+	updated := <-puts
+	require.Contains(t, updated, before+"[")
+	require.Contains(t, updated, "]"+after)
+
+	var policy struct {
+		Statement []json.RawMessage
 	}
+	require.NoError(t, json.Unmarshal([]byte(updated), &policy))
+	require.Len(t, policy.Statement, 3)
+	require.Equal(t, foreign, string(policy.Statement[0])) //nolint:testifylint // byte-for-byte preservation is the property under test
+	require.JSONEq(t, `{"Sid":"cosibaalice","Effect":"Allow","Principal":{"AWS":["ba-alice"]},"Action":["s3:PutObject"],"Resource":["arn:aws:s3:::test-bucket/*"]}`, string(policy.Statement[1]))
+	require.Equal(t, other, string(policy.Statement[2])) //nolint:testifylint // byte-for-byte preservation is the property under test
+}
 
-	// TC-U-040: New policy with read-write actions
-	// The driver uses "s3:*" which covers all S3 actions including read-write.
-	t.Run("TC-U-040_new_policy_with_readwrite_actions", func(t *testing.T) {
-		t.Parallel()
+func TestRemoveAccessStatementDeletesEmptyPolicy(t *testing.T) {
+	t.Parallel()
 
-		policy := newBucketPolicy("test-bucket", "AKID001")
-		require.Equal(t, "2012-10-17", policy.Version)
-		require.Len(t, policy.Statement, 1)
+	for _, setWithoutActions := range []bool{false, true} {
+		t.Run(fmt.Sprintf("set_without_actions_%t", setWithoutActions), func(t *testing.T) {
+			t.Parallel()
 
-		stmt := policy.Statement[0]
-		require.Equal(t, "Allow", stmt.Effect)
-		require.Contains(t, stmt.Principal["AWS"], "AKID001")
-		// The driver grants "s3:*" which includes all operations (read + write)
-		require.Equal(t, "s3:*", stmt.Action)
-		require.Contains(t, stmt.Resource, "arn:aws:s3:::test-bucket")
-		require.Contains(t, stmt.Resource, "arn:aws:s3:::test-bucket/*")
-	})
-
-	// TC-U-041: Read-only actions subset check
-	// The driver always uses "s3:*" for simplicity; this test documents that behavior.
-	t.Run("TC-U-041_policy_action_covers_readonly", func(t *testing.T) {
-		t.Parallel()
-
-		policy := newBucketPolicy("test-bucket", "AKID001")
-		// "s3:*" is a wildcard that matches s3:GetObject and s3:ListBucket
-		require.Equal(t, "s3:*", policy.Statement[0].Action)
-	})
-
-	// TC-U-042: Write-only actions subset check
-	// The driver always uses "s3:*" for simplicity; this test documents that behavior.
-	t.Run("TC-U-042_policy_action_covers_writeonly", func(t *testing.T) {
-		t.Parallel()
-
-		policy := newBucketPolicy("test-bucket", "AKID001")
-		// "s3:*" is a wildcard that matches s3:PutObject
-		require.Equal(t, "s3:*", policy.Statement[0].Action)
-	})
-
-	// TC-U-043: Add principal to existing policy (merge)
-	t.Run("TC-U-043_add_principal_to_existing_policy", func(t *testing.T) {
-		t.Parallel()
-
-		policy := newBucketPolicy("test-bucket", "AKID001")
-		resource := policy.Statement[0].Resource
-
-		// Simulate PutBucketPolicy merge logic
-		merged := false
-		for i, stmt := range policy.Statement {
-			if stmt.Effect == "Allow" && stmt.Action == "s3:*" {
-				if !slices.Contains(policy.Statement[i].Principal["AWS"], "AKID002") {
-					policy.Statement[i].Principal["AWS"] = append(policy.Statement[i].Principal["AWS"], "AKID002")
+			methods := make(chan string, 3)
+			c := newTestS3Client(t, func(w http.ResponseWriter, r *http.Request) {
+				methods <- r.Method
+				switch r.Method {
+				case http.MethodGet:
+					_, _ = io.WriteString(w, `{"Version":"2012-10-17","Statement":[{"Sid":"cosibaalice","Effect":"Allow","Principal":{"AWS":["ba-alice"]},"Action":["s3:ListBucket"],"Resource":["arn:aws:s3:::test-bucket"]}]}`)
+				case http.MethodDelete:
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					w.WriteHeader(http.StatusMethodNotAllowed)
 				}
-				merged = true
-				break
-			}
-		}
-		require.True(t, merged)
-		require.Len(t, policy.Statement, 1, "should merge into existing statement, not add a new one")
-		require.Contains(t, policy.Statement[0].Principal["AWS"], "AKID001")
-		require.Contains(t, policy.Statement[0].Principal["AWS"], "AKID002")
-		require.Equal(t, resource, policy.Statement[0].Resource)
-	})
-
-	// TC-U-044: Remove principal from multi-principal policy
-	t.Run("TC-U-044_remove_principal_from_multi_principal_policy", func(t *testing.T) {
-		t.Parallel()
-
-		policy := newBucketPolicy("test-bucket", "AKID001")
-		policy.Statement[0].Principal["AWS"] = append(policy.Statement[0].Principal["AWS"], "AKID002")
-
-		// Simulate RemoveBucketPolicyPrincipal logic
-		var remaining []BucketPolicyStmt
-		for _, stmt := range policy.Statement {
-			principals := stmt.Principal["AWS"]
-			filtered := slices.DeleteFunc(slices.Clone(principals), func(p string) bool {
-				return p == "AKID001"
 			})
-			if len(filtered) > 0 {
-				stmt.Principal["AWS"] = filtered
-				remaining = append(remaining, stmt)
+
+			if setWithoutActions {
+				require.NoError(t, c.SetAccessStatement(t.Context(), "test-bucket", "ba-alice", nil, nil))
+			} else {
+				require.NoError(t, c.RemoveAccessStatement(t.Context(), "test-bucket", "ba-alice"))
 			}
-		}
+			require.Len(t, methods, 2)
+			require.Equal(t, http.MethodGet, <-methods)
+			require.Equal(t, http.MethodDelete, <-methods)
+		})
+	}
+}
 
-		require.Len(t, remaining, 1)
-		require.Equal(t, []string{"AKID002"}, remaining[0].Principal["AWS"])
-	})
+func TestAccessStatementMissingBucketAndPolicy(t *testing.T) {
+	t.Parallel()
 
-	// TC-U-045: Remove last principal from policy
-	t.Run("TC-U-045_remove_last_principal_from_policy", func(t *testing.T) {
-		t.Parallel()
+	for _, code := range []string{"NoSuchBucket", "NoSuchBucketPolicy", "missing_statement"} {
+		t.Run(code, func(t *testing.T) {
+			t.Parallel()
 
-		policy := newBucketPolicy("test-bucket", "AKID001")
-
-		// Simulate RemoveBucketPolicyPrincipal logic
-		var remaining []BucketPolicyStmt
-		for _, stmt := range policy.Statement {
-			principals := stmt.Principal["AWS"]
-			filtered := slices.DeleteFunc(slices.Clone(principals), func(p string) bool {
-				return p == "AKID001"
+			c := newTestS3Client(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet {
+					w.WriteHeader(http.StatusMethodNotAllowed)
+					return
+				}
+				if code == "missing_statement" {
+					_, _ = io.WriteString(w, `{"Version":"2012-10-17","Statement":[{"Sid":"other","Effect":"Allow","Principal":{"AWS":["ba-alice"]},"Action":["s3:ListBucket"],"Resource":["arn:aws:s3:::test-bucket"]}]}`)
+					return
+				}
+				writeS3Error(w, http.StatusNotFound, code, code)
 			})
-			if len(filtered) > 0 {
-				stmt.Principal["AWS"] = filtered
-				remaining = append(remaining, stmt)
+
+			require.NoError(t, c.RemoveAccessStatement(t.Context(), "test-bucket", "ba-alice"))
+			if code == "NoSuchBucket" {
+				err := c.SetAccessStatement(t.Context(), "test-bucket", "ba-alice", []string{"s3:ListBucket"}, []string{"arn:aws:s3:::test-bucket"})
+				require.ErrorIs(t, err, ErrNoSuchBucket)
 			}
-		}
+		})
+	}
+}
 
-		// No remaining statements means the entire policy should be deleted
-		require.Empty(t, remaining)
-	})
+func TestSetAccessStatementPolicyTooLarge(t *testing.T) {
+	t.Parallel()
 
-	// TC-U-046: Principal uses access key ID, not ARN
-	t.Run("TC-U-046_principal_uses_access_key_id_not_arn", func(t *testing.T) {
-		t.Parallel()
+	const sizeMessage = "Normalized policy document exceeds the maximum allowed size of 20480 bytes"
+	tests := []struct {
+		name, code, message string
+		tooLarge            bool
+	}{
+		{name: "size_limit", code: "MalformedPolicy", message: sizeMessage, tooLarge: true},
+		{name: "other_malformed_policy", code: "MalformedPolicy", message: "Policy has invalid action"},
+		{name: "unrelated_code", code: "InvalidRequest", message: sizeMessage},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			c := newTestS3Client(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method {
+				case http.MethodGet:
+					writeS3Error(w, http.StatusNotFound, "NoSuchBucketPolicy", "The bucket policy does not exist")
+				case http.MethodPut:
+					writeS3Error(w, http.StatusBadRequest, tt.code, tt.message)
+				default:
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				}
+			})
 
-		policy := newBucketPolicy("test-bucket", "AKIAIOSFODNN7EXAMPLE")
-		principals := policy.Statement[0].Principal["AWS"]
-		require.Len(t, principals, 1)
-		// Must be raw access key ID, NOT an ARN
-		require.Equal(t, "AKIAIOSFODNN7EXAMPLE", principals[0])
-		require.NotContains(t, principals[0], "arn:aws:iam::")
-	})
+			err := c.SetAccessStatement(t.Context(), "test-bucket", "ba-alice", []string{"s3:ListBucket"}, []string{"arn:aws:s3:::test-bucket"})
+			if tt.tooLarge {
+				require.ErrorIs(t, err, ErrPolicyTooLarge)
+			} else {
+				require.Error(t, err)
+				require.NotErrorIs(t, err, ErrPolicyTooLarge)
+			}
+			var apiErr smithy.APIError
+			require.ErrorAs(t, err, &apiErr)
+			require.Equal(t, tt.message, apiErr.ErrorMessage())
+		})
+	}
+}
 
-	// TC-U-047: Resource format is correct
-	t.Run("TC-U-047_resource_format_is_correct", func(t *testing.T) {
-		t.Parallel()
+func newTestS3Client(t *testing.T, handler http.HandlerFunc) *Client {
+	t.Helper()
 
-		policy := newBucketPolicy("my-bucket", "AKID001")
-		resources := policy.Statement[0].Resource
-		require.Len(t, resources, 2)
-		require.Equal(t, "arn:aws:s3:::my-bucket", resources[0])
-		require.Equal(t, "arn:aws:s3:::my-bucket/*", resources[1])
-	})
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	return NewClient(srv.URL, srv.URL, "test-admin", "test-secret")
+}
 
-	// TC-U-048: Actions map for each access mode
-	// The driver uses "s3:*" for all grant operations (no per-mode differentiation).
-	t.Run("TC-U-048_actions_map_for_all_access_modes", func(t *testing.T) {
-		t.Parallel()
-
-		policy := newBucketPolicy("test-bucket", "AKID001")
-		// The driver always uses "s3:*" which covers ReadOnly, WriteOnly, and ReadWrite
-		require.Equal(t, "s3:*", policy.Statement[0].Action)
-	})
+func writeS3Error(w http.ResponseWriter, status int, code, message string) {
+	if code != "" {
+		w.Header().Set("Content-Type", "application/xml")
+	}
+	w.WriteHeader(status)
+	if code != "" {
+		_ = xml.NewEncoder(w).Encode(apiErrorResponse{Code: code, Message: message})
+	}
 }
 
 func TestParseAdminError(t *testing.T) {

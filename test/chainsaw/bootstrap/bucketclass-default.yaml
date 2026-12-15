@@ -1,6 +1,7 @@
-apiVersion: objectstorage.k8s.io/v1alpha1
+apiVersion: objectstorage.k8s.io/v1alpha2
 kind: BucketClass
 metadata:
   name: versitygw-e2e
-driverName: versitygw.cosi.dev
-deletionPolicy: Delete
+spec:
+  driverName: versitygw.cosi.dev
+  deletionPolicy: Delete

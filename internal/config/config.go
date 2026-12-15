@@ -3,11 +3,17 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"net/url"
+	"regexp"
+	"strings"
 )
 
 // DefaultRegion is the default AWS region used when none is specified.
 const DefaultRegion = "us-east-1"
+
+// The pinned sidecar applies DNS-1035 validation to each dot-separated label.
+var dns1035Label = regexp.MustCompile(`^[a-z]([-a-z0-9]*[a-z0-9])?$`)
 
 // Config holds the driver configuration parsed from flags and environment variables.
 type Config struct {
@@ -27,11 +33,18 @@ func (c *Config) ApplyDefaults() {
 	}
 }
 
-// Validate checks that all required configuration fields are set.
-// It returns an error describing the first missing required field.
+// Validate reports the first missing or invalid configuration field.
 func (c *Config) Validate() error {
 	if c.DriverName == "" {
 		return errors.New("driver-name is required")
+	}
+	if len(c.DriverName) > 63 {
+		return errors.New("driver-name must be no more than 63 bytes")
+	}
+	for label := range strings.SplitSeq(c.DriverName, ".") {
+		if !dns1035Label.MatchString(label) {
+			return fmt.Errorf("driver-name label %q must be a DNS-1035 label", label)
+		}
 	}
 	if c.S3Endpoint == "" {
 		return errors.New("versitygw-s3-endpoint is required")

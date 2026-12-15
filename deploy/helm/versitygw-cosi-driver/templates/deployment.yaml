@@ -7,6 +7,8 @@ metadata:
     {{- include "versitygw-cosi-driver.labels" . | nindent 4 }}
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       {{- include "versitygw-cosi-driver.selectorLabels" . | nindent 6 }}
@@ -67,11 +69,10 @@ spec:
           imagePullPolicy: {{ .Values.sidecar.image.pullPolicy }}
           securityContext:
             {{- toYaml .Values.sidecar.securityContext | nindent 12 }}
+          {{- with .Values.sidecar.extraArgs }}
           args:
-            - "--driver-addr=unix:///var/lib/cosi/cosi.sock"
-            {{- range .Values.sidecar.extraArgs }}
-            - {{ . | quote }}
-            {{- end }}
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           volumeMounts:
             - name: socket-dir
               mountPath: /var/lib/cosi

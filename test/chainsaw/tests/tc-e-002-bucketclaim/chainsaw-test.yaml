@@ -6,41 +6,105 @@ spec:
   bindings:
     - name: bucketClassDefault
       value: ($values.bucketClassDefault)
+    - name: verifierImage
+      value: ($values.verifierImage)
+    - name: rootAccessKey
+      value: ($values.rootAccessKey)
+    - name: rootSecretKey
+      value: ($values.rootSecretKey)
   steps:
-    - name: create-bucketclaim-and-verify-bucket-crd
+    - name: claim-creates-a-backend-bucket
       try:
         - apply:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketClaim
               metadata:
                 name: claim
               spec:
                 bucketClassName: ($bucketClassDefault)
-                protocols: [s3]
+                protocols: [S3]
         - assert:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketClaim
               metadata:
                 name: claim
               status:
-                bucketReady: true
-                (bucketName != ''): true
+                readyToUse: true
+                protocols: [S3]
+                (boundBucketName != null && boundBucketName != ''): true
         - script:
-            content: |
-              set -eu
-              # The assert above already gated on (bucketName != ''), so
-              # status.bucketName is populated by the time this script runs.
-              BUCKET=$(kubectl get bucketclaim claim -n $NAMESPACE -o jsonpath='{.status.bucketName}')
-              kubectl get bucket "$BUCKET"
+            content: kubectl get bucketclaim claim -n "$NAMESPACE" -o json
             env:
               - name: NAMESPACE
                 value: ($namespace)
-
+            outputs:
+              - name: bucketName
+                value: (json_parse($stdout).status.boundBucketName)
+              - name: claimUID
+                value: (json_parse($stdout).metadata.uid)
+        - assert:
+            resource:
+              apiVersion: objectstorage.k8s.io/v1alpha2
+              kind: Bucket
+              metadata:
+                name: ($bucketName)
+              spec:
+                bucketClaimRef:
+                  namespace: ($namespace)
+                  name: claim
+                  uid: ($claimUID)
+              status:
+                bucketID: ($bucketName)
+                readyToUse: true
+                protocols: [S3]
+        - script:
+            content: kubectl get bucket "$BUCKET_NAME" -o json
+            env:
+              - name: BUCKET_NAME
+                value: ($bucketName)
+            outputs:
+              - name: bucketID
+                value: (json_parse($stdout).status.bucketID)
+        - create:
+            resource:
+              apiVersion: batch/v1
+              kind: Job
+              metadata:
+                name: head-created-bucket
+              spec:
+                backoffLimit: 0
+                template:
+                  spec:
+                    restartPolicy: Never
+                    containers:
+                      - name: verifier
+                        image: ($verifierImage)
+                        imagePullPolicy: Never
+                        command: [/usr/local/bin/admin.sh]
+                        args: [head-bucket-by-name, $(BUCKET_NAME)]
+                        env:
+                          - name: ROOT_ACCESS_KEY
+                            value: ($rootAccessKey)
+                          - name: ROOT_SECRET_KEY
+                            value: ($rootSecretKey)
+                          - name: BUCKET_NAME
+                            value: ($bucketID)
+        - assert:
+            resource:
+              apiVersion: batch/v1
+              kind: Job
+              metadata:
+                name: head-created-bucket
+              status:
+                succeeded: 1
+      catch:
+        - podLogs:
+            tail: 80
       cleanup:
         - script:
-            content: ../../cleanup.sh full $NAMESPACE
+            content: ../../cleanup.sh "$NAMESPACE"
             env:
               - name: NAMESPACE
                 value: ($namespace)

@@ -3,9 +3,6 @@ kind: Test
 metadata:
   name: tc-e-010-full-lifecycle
 spec:
-  # Exercises the full COSI lifecycle end-to-end:
-  #   BucketClaim → Ready → BucketAccess → Ready → PutObject → GetObject →
-  #   delete BucketAccess → PutObject denied → delete BucketClaim → bucket gone.
   bindings:
     - name: bucketClassDefault
       value: ($values.bucketClassDefault)
@@ -18,160 +15,170 @@ spec:
     - name: rootSecretKey
       value: ($values.rootSecretKey)
   steps:
-    - name: provision-claim-and-access
+    - name: provision-and-use-the-bucket
       try:
         - apply:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketClaim
               metadata:
                 name: claim
               spec:
                 bucketClassName: ($bucketClassDefault)
-                protocols: [s3]
+                protocols: [S3]
         - assert:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketClaim
               metadata:
                 name: claim
               status:
-                bucketReady: true
-                (bucketName != ''): true
+                readyToUse: true
+                protocols: [S3]
+                (boundBucketName != null && boundBucketName != ''): true
         - apply:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketAccess
               metadata:
                 name: access
               spec:
-                bucketClaimName: claim
                 bucketAccessClassName: ($bucketAccessClassDefault)
-                credentialsSecretName: creds
+                protocol: S3
+                bucketClaims:
+                  - bucketClaimName: claim
+                    accessSecretName: creds
+                    accessModes:
+                      objectData: ReadWrite
         - assert:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketAccess
               metadata:
                 name: access
               status:
-                accessGranted: true
-
+                (conditions[?type == 'Provisioned']):
+                  - status: "True"
+        - create:
+            resource:
+              apiVersion: batch/v1
+              kind: Job
+              metadata:
+                name: use-bucket
+              spec:
+                backoffLimit: 0
+                template:
+                  spec:
+                    restartPolicy: Never
+                    containers:
+                      - name: verifier
+                        image: ($verifierImage)
+                        imagePullPolicy: Never
+                        command: [/bin/sh, -eu, -c]
+                        args:
+                          - |
+                              /usr/local/bin/entrypoint.sh put-object test-key test-value
+                              /usr/local/bin/entrypoint.sh get-object test-key test-value
+                              /usr/local/bin/entrypoint.sh list-objects test-key
+                              /usr/local/bin/entrypoint.sh delete-object test-key
+                        volumeMounts:
+                          - name: creds
+                            mountPath: /conf
+                            readOnly: true
+                    volumes:
+                      - name: creds
+                        secret:
+                          secretName: creds
+        - assert:
+            resource:
+              apiVersion: batch/v1
+              kind: Job
+              metadata:
+                name: use-bucket
+              status:
+                succeeded: 1
+      catch:
+        - podLogs:
+            tail: 80
       cleanup:
         - script:
-            content: ../../cleanup.sh full $NAMESPACE
+            content: ../../cleanup.sh "$NAMESPACE"
             env:
               - name: NAMESPACE
                 value: ($namespace)
-
-    - name: put-then-get-before-revoke
+    - name: revoke-credentials-and-delete-the-empty-bucket
       try:
-        - create:
-            resource:
-              apiVersion: batch/v1
-              kind: Job
-              metadata:
-                name: put-obj
-              spec:
-                ttlSecondsAfterFinished: 60
-                backoffLimit: 0
-                template:
-                  spec:
-                    restartPolicy: Never
-                    containers:
-                      - name: verifier
-                        image: ($verifierImage)
-                        imagePullPolicy: Never
-                        args: [put-object, test-key, test-value]
-                        volumeMounts:
-                          - { name: creds, mountPath: /conf }
-                    volumes:
-                      - name: creds
-                        secret:
-                          secretName: creds
-                          items:
-                            - { key: BucketInfo, path: BucketInfo }
         - assert:
             resource:
-              apiVersion: batch/v1
-              kind: Job
+              apiVersion: objectstorage.k8s.io/v1alpha2
+              kind: BucketClaim
               metadata:
-                name: put-obj
+                name: claim
               status:
-                succeeded: 1
-        - create:
-            resource:
-              apiVersion: batch/v1
-              kind: Job
-              metadata:
-                name: get-obj
-              spec:
-                ttlSecondsAfterFinished: 60
-                backoffLimit: 0
-                template:
-                  spec:
-                    restartPolicy: Never
-                    containers:
-                      - name: verifier
-                        image: ($verifierImage)
-                        imagePullPolicy: Never
-                        args: [get-object, test-key, test-value]
-                        volumeMounts:
-                          - { name: creds, mountPath: /conf }
-                    volumes:
-                      - name: creds
-                        secret:
-                          secretName: creds
-                          items:
-                            - { key: BucketInfo, path: BucketInfo }
+                readyToUse: true
+                protocols: [S3]
+                (boundBucketName != null && boundBucketName != ''): true
+        - script:
+            content: kubectl get bucketclaim claim -n "$NAMESPACE" -o json
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+            outputs:
+              - name: bucketName
+                value: (json_parse($stdout).status.boundBucketName)
         - assert:
             resource:
-              apiVersion: batch/v1
-              kind: Job
+              apiVersion: objectstorage.k8s.io/v1alpha2
+              kind: Bucket
               metadata:
-                name: get-obj
+                name: ($bucketName)
+              spec:
+                bucketClaimRef:
+                  namespace: ($namespace)
+                  name: claim
               status:
-                succeeded: 1
-
-    - name: snapshot-creds-delete-access-and-assert-denied
-      try:
+                bucketID: ($bucketName)
+                readyToUse: true
+                protocols: [S3]
+        - script:
+            content: kubectl get bucket "$BUCKET_NAME" -o json
+            env:
+              - name: BUCKET_NAME
+                value: ($bucketName)
+            outputs:
+              - name: bucketID
+                value: (json_parse($stdout).status.bucketID)
         - script:
             content: |
-              set +e
-              BI=$(kubectl get secret creds -n $NAMESPACE -o jsonpath='{.data.BucketInfo}')
-              BUCKET=$(kubectl get bucketclaim claim -n $NAMESPACE -o jsonpath='{.status.bucketName}')
-              kubectl create secret generic creds-snapshot -n $NAMESPACE --from-literal=placeholder=x
-              kubectl patch secret creds-snapshot -n $NAMESPACE --type=json -p "[{\"op\":\"add\",\"path\":\"/data/BucketInfo\",\"value\":\"$BI\"}]"
-              kubectl create configmap bucket-info -n $NAMESPACE --from-literal=name="$BUCKET"
-              # Delete BucketAccess and best-effort strip finalizers for the
-              # COSI v0.2.2 bug where Secret retains secret-protection after
-              # BucketAccess deletion (upstream #79/#227). The `error:`
-              # assertion below does the final state check and retries within
-              # the Chainsaw error timeout, so no polling loop is needed here.
-              kubectl delete bucketaccess access -n $NAMESPACE --wait=false
-              kubectl patch bucketaccess access -n $NAMESPACE --type=merge \
-                -p '{"metadata":{"finalizers":null}}' 2>/dev/null || true
-              kubectl patch secret creds -n $NAMESPACE --type=merge \
-                -p '{"metadata":{"finalizers":null}}' 2>/dev/null || true
-              kubectl delete secret creds -n $NAMESPACE --ignore-not-found 2>/dev/null || true
-              exit 0
+              kubectl get secret creds -n "$NAMESPACE" -o json |
+                    jq '{apiVersion, kind, metadata: {name: "creds-snapshot", namespace: .metadata.namespace}, type, data}' |
+                    kubectl create -f -
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+        - script:
+            content: kubectl delete bucketaccess access -n "$NAMESPACE" --wait=false
             env:
               - name: NAMESPACE
                 value: ($namespace)
         - error:
             resource:
-              apiVersion: v1
-              kind: Secret
+              apiVersion: objectstorage.k8s.io/v1alpha2
+              kind: BucketAccess
               metadata:
-                name: creds
+                name: access
+        - script:
+            content: kubectl wait --for=delete secret/creds -n "$NAMESPACE" --timeout=50s
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
         - create:
             resource:
               apiVersion: batch/v1
               kind: Job
               metadata:
-                name: put-denied
+                name: put-after-revoke
               spec:
-                ttlSecondsAfterFinished: 60
                 backoffLimit: 0
                 template:
                   spec:
@@ -180,51 +187,72 @@ spec:
                       - name: verifier
                         image: ($verifierImage)
                         imagePullPolicy: Never
-                        args: [expect-403, put-object, denied-key, denied]
+                        args: [expect-revoked, put-object, denied-key, denied]
                         volumeMounts:
-                          - { name: creds, mountPath: /conf }
+                          - name: creds
+                            mountPath: /conf
+                            readOnly: true
                     volumes:
                       - name: creds
                         secret:
                           secretName: creds-snapshot
-                          items:
-                            - { key: BucketInfo, path: BucketInfo }
         - assert:
             resource:
               apiVersion: batch/v1
               kind: Job
               metadata:
-                name: put-denied
+                name: put-after-revoke
               status:
                 succeeded: 1
-
-    - name: delete-bucketclaim-and-assert-bucketclaim-gone
-      # Step 8 of the TC-E-010 spec. Step 9 ("verify bucket gone from VersityGW")
-      # is covered independently by TC-E-009 and omitted here to avoid depending
-      # on the controller's finalizer-driven S3 delete, which is the same
-      # COSI v0.2.2 bug we work around elsewhere (upstream #79, #227). A normal
-      # delete path is exercised in TC-E-009; here we only verify the
-      # Kubernetes-side deletion reaches completion.
-      try:
         - script:
-            content: |
-              set +e
-              kubectl delete bucketclaim claim -n $NAMESPACE --wait=false
-              for b in $(kubectl get buckets -o name 2>/dev/null); do
-                owner=$(kubectl get $b -o jsonpath='{.spec.bucketClaim.namespace}' 2>/dev/null)
-                if [ "$owner" = "$NAMESPACE" ]; then
-                  kubectl patch $b --type=merge -p '{"metadata":{"finalizers":null}}' 2>/dev/null || true
-                fi
-              done
-              kubectl patch bucketclaim claim -n $NAMESPACE --type=merge \
-                -p '{"metadata":{"finalizers":null}}' 2>/dev/null || true
-              exit 0
+            content: kubectl delete bucketclaim claim -n "$NAMESPACE" --wait=false
             env:
               - name: NAMESPACE
                 value: ($namespace)
         - error:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketClaim
               metadata:
                 name: claim
+        - error:
+            resource:
+              apiVersion: objectstorage.k8s.io/v1alpha2
+              kind: Bucket
+              metadata:
+                name: ($bucketName)
+        - create:
+            resource:
+              apiVersion: batch/v1
+              kind: Job
+              metadata:
+                name: head-after-delete
+              spec:
+                backoffLimit: 0
+                template:
+                  spec:
+                    restartPolicy: Never
+                    containers:
+                      - name: verifier
+                        image: ($verifierImage)
+                        imagePullPolicy: Never
+                        command: [/usr/local/bin/admin.sh]
+                        args: [head-bucket-not-found, $(BUCKET_NAME)]
+                        env:
+                          - name: ROOT_ACCESS_KEY
+                            value: ($rootAccessKey)
+                          - name: ROOT_SECRET_KEY
+                            value: ($rootSecretKey)
+                          - name: BUCKET_NAME
+                            value: ($bucketID)
+        - assert:
+            resource:
+              apiVersion: batch/v1
+              kind: Job
+              metadata:
+                name: head-after-delete
+              status:
+                succeeded: 1
+      catch:
+        - podLogs:
+            tail: 80

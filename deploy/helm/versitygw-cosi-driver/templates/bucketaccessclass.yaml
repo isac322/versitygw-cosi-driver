@@ -1,14 +1,20 @@
 {{- if .Values.bucketAccessClass.create }}
-apiVersion: objectstorage.k8s.io/v1alpha1
+apiVersion: objectstorage.k8s.io/v1alpha2
 kind: BucketAccessClass
 metadata:
   name: {{ include "versitygw-cosi-driver.bucketAccessClassName" . }}
   labels:
     {{- include "versitygw-cosi-driver.labels" . | nindent 4 }}
-driverName: {{ include "versitygw-cosi-driver.driverName" . }}
-authenticationType: {{ .Values.bucketAccessClass.authenticationType }}
-{{- with .Values.bucketAccessClass.parameters }}
-parameters:
-  {{- toYaml . | nindent 2 }}
-{{- end }}
+spec:
+  driverName: {{ include "versitygw-cosi-driver.driverName" . | quote }}
+  authenticationType: {{ .Values.bucketAccessClass.authenticationType }}
+  multiBucketAccess: {{ .Values.bucketAccessClass.multiBucketAccess }}
+  {{- with .Values.bucketAccessClass.disallowedBucketAccessModes }}
+  disallowedBucketAccessModes:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .Values.bucketAccessClass.parameters }}
+  parameters:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 {{- end }}

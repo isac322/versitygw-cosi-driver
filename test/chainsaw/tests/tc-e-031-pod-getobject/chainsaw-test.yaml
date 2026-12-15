@@ -15,42 +15,64 @@ spec:
     - name: rootSecretKey
       value: ($values.rootSecretKey)
   steps:
-    - name: create-claim-and-seed-object-via-admin
+    - name: pod-reads-bytes-seeded-by-admin
       try:
         - apply:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketClaim
               metadata:
                 name: claim
               spec:
                 bucketClassName: ($bucketClassDefault)
-                protocols: [s3]
+                protocols: [S3]
         - assert:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketClaim
               metadata:
                 name: claim
               status:
-                bucketReady: true
-                (bucketName != ''): true
+                readyToUse: true
+                protocols: [S3]
+                (boundBucketName != null && boundBucketName != ''): true
         - script:
-            content: |
-              set -eu
-              BUCKET=$(kubectl get bucketclaim claim -n $NAMESPACE -o jsonpath='{.status.bucketName}')
-              kubectl create configmap bucket-info -n $NAMESPACE --from-literal=name="$BUCKET"
+            content: kubectl get bucketclaim claim -n "$NAMESPACE" -o json
             env:
               - name: NAMESPACE
                 value: ($namespace)
+            outputs:
+              - name: bucketName
+                value: (json_parse($stdout).status.boundBucketName)
+        - assert:
+            resource:
+              apiVersion: objectstorage.k8s.io/v1alpha2
+              kind: Bucket
+              metadata:
+                name: ($bucketName)
+              spec:
+                bucketClaimRef:
+                  namespace: ($namespace)
+                  name: claim
+              status:
+                bucketID: ($bucketName)
+                readyToUse: true
+                protocols: [S3]
+        - script:
+            content: kubectl get bucket "$BUCKET_NAME" -o json
+            env:
+              - name: BUCKET_NAME
+                value: ($bucketName)
+            outputs:
+              - name: bucketID
+                value: (json_parse($stdout).status.bucketID)
         - create:
             resource:
               apiVersion: batch/v1
               kind: Job
               metadata:
-                name: admin-seed
+                name: seed-object
               spec:
-                ttlSecondsAfterFinished: 60
                 backoffLimit: 0
                 template:
                   spec:
@@ -67,54 +89,45 @@ spec:
                           - name: ROOT_SECRET_KEY
                             value: ($rootSecretKey)
                           - name: BUCKET_NAME
-                            valueFrom:
-                              configMapKeyRef:
-                                name: bucket-info
-                                key: name
+                            value: ($bucketID)
         - assert:
             resource:
               apiVersion: batch/v1
               kind: Job
               metadata:
-                name: admin-seed
+                name: seed-object
               status:
                 succeeded: 1
-
-      cleanup:
-        - script:
-            content: ../../cleanup.sh full $NAMESPACE
-            env:
-              - name: NAMESPACE
-                value: ($namespace)
-
-    - name: create-access-and-get-object-from-pod
-      try:
         - apply:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketAccess
               metadata:
                 name: access
               spec:
-                bucketClaimName: claim
                 bucketAccessClassName: ($bucketAccessClassDefault)
-                credentialsSecretName: creds
+                protocol: S3
+                bucketClaims:
+                  - bucketClaimName: claim
+                    accessSecretName: creds
+                    accessModes:
+                      objectData: ReadWrite
         - assert:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketAccess
               metadata:
                 name: access
               status:
-                accessGranted: true
+                (conditions[?type == 'Provisioned']):
+                  - status: "True"
         - create:
             resource:
               apiVersion: batch/v1
               kind: Job
               metadata:
-                name: user-get
+                name: get-from-pod
               spec:
-                ttlSecondsAfterFinished: 60
                 backoffLimit: 0
                 template:
                   spec:
@@ -123,20 +136,33 @@ spec:
                       - name: verifier
                         image: ($verifierImage)
                         imagePullPolicy: Never
-                        args: [get-object, test-get-key, test-get-value-031]
+                        command: [/bin/sh, -eu, -c]
+                        args:
+                          - |
+                              /usr/local/bin/entrypoint.sh get-object test-get-key test-get-value-031
+                              /usr/local/bin/entrypoint.sh delete-object test-get-key
                         volumeMounts:
-                          - { name: creds, mountPath: /conf }
+                          - name: creds
+                            mountPath: /conf
+                            readOnly: true
                     volumes:
                       - name: creds
                         secret:
                           secretName: creds
-                          items:
-                            - { key: BucketInfo, path: BucketInfo }
         - assert:
             resource:
               apiVersion: batch/v1
               kind: Job
               metadata:
-                name: user-get
+                name: get-from-pod
               status:
                 succeeded: 1
+      catch:
+        - podLogs:
+            tail: 80
+      cleanup:
+        - script:
+            content: ../../cleanup.sh "$NAMESPACE"
+            env:
+              - name: NAMESPACE
+                value: ($namespace)

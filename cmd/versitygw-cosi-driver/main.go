@@ -24,7 +24,7 @@ import (
 func main() {
 	var cfg config.Config
 
-	flag.StringVar(&cfg.Endpoint, "endpoint", "/var/lib/cosi/cosi.sock", "Path to the COSI Unix socket")
+	flag.StringVar(&cfg.Endpoint, "endpoint", envOrDefault("COSI_ENDPOINT", "unix:///var/lib/cosi/cosi.sock"), "Path or unix:// URL for the COSI Unix socket")
 	flag.StringVar(&cfg.DriverName, "driver-name", envOrDefault("DRIVER_NAME", ""), "COSI driver name (required)")
 	flag.StringVar(&cfg.S3Endpoint, "versitygw-s3-endpoint", envOrDefault("VERSITYGW_S3_ENDPOINT", "http://localhost:7070"), "versitygw S3 API endpoint URL")
 	flag.StringVar(&cfg.AdminEndpoint, "versitygw-admin-endpoint", envOrDefault("VERSITYGW_ADMIN_ENDPOINT", "http://localhost:7071"), "versitygw Admin API endpoint URL")

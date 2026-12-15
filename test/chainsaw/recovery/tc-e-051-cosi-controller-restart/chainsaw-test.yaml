@@ -8,140 +8,241 @@ spec:
       value: ($values.bucketClassDefault)
     - name: bucketAccessClassDefault
       value: ($values.bucketAccessClassDefault)
+    - name: verifierImage
+      value: ($values.verifierImage)
+    - name: cosiControllerNamespace
+      value: ($values.cosiControllerNamespace)
+    - name: cosiControllerDeployment
+      value: ($values.cosiControllerDeployment)
   steps:
-    - name: create-stack
-      cleanup:
-        # Wait for the COSI central controller to be Available before
-        # stripping finalizers — a mid-restart controller cannot drive
-        # delete RPCs at all. The 3-arg variant of cleanup.sh auto-probes
-        # both known COSI controller locations so cleanup matches
-        # whichever layout the test body restarted (v0.2.x or older).
-        - script:
-            content: ../../cleanup.sh recovery $NAMESPACE
-            env:
-              - name: NAMESPACE
-                value: ($namespace)
+    - name: issue-credentials-and-write-before-restart
       try:
         - apply:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketClaim
               metadata:
                 name: claim
               spec:
                 bucketClassName: ($bucketClassDefault)
-                protocols: [s3]
+                protocols: [S3]
         - assert:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketClaim
               metadata:
                 name: claim
               status:
-                bucketReady: true
-                (bucketName != ''): true
+                readyToUse: true
+                protocols: [S3]
+                (boundBucketName != null && boundBucketName != ''): true
         - apply:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketAccess
               metadata:
                 name: access
               spec:
-                bucketClaimName: claim
                 bucketAccessClassName: ($bucketAccessClassDefault)
-                credentialsSecretName: creds
+                protocol: S3
+                bucketClaims:
+                  - bucketClaimName: claim
+                    accessSecretName: creds
+                    accessModes:
+                      objectData: ReadWrite
         - assert:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketAccess
               metadata:
                 name: access
               status:
-                accessGranted: true
-
-    - name: restart-cosi-controller
-      # Probe both possible upstream namespace/deployment pairs (v0.2.x used
-      # container-object-storage-system; older layouts used objectstorage-
-      # provisioner-system). Whichever exists is the one we restart.
+                (conditions[?type == 'Provisioned']):
+                  - status: "True"
+        - script:
+            content: |
+              kubectl get secret creds -n "$NAMESPACE" -o json |
+                    jq '{apiVersion, kind, metadata: {name: "creds-snapshot", namespace: .metadata.namespace}, type, data}' |
+                    kubectl create -f -
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+        - apply:
+            resource:
+              apiVersion: v1
+              kind: Pod
+              metadata:
+                name: verifier
+              spec:
+                restartPolicy: Never
+                containers:
+                  - name: verifier
+                    image: ($verifierImage)
+                    imagePullPolicy: Never
+                    args: [idle]
+                    volumeMounts:
+                      - name: creds
+                        mountPath: /conf
+                        readOnly: true
+                volumes:
+                  - name: creds
+                    secret:
+                      secretName: creds-snapshot
+        - script:
+            content: |
+              set -eu
+              kubectl wait --for=condition=Ready pod/verifier -n "$NAMESPACE" --timeout=30s
+              kubectl exec -n "$NAMESPACE" verifier -- /usr/local/bin/entrypoint.sh put-object pre-restart pre-data
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+      cleanup:
+        - script:
+            content: ../../cleanup.sh "$NAMESPACE" "$DEPLOY_NAMESPACE" "$DEPLOYMENT"
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: DEPLOY_NAMESPACE
+                value: ($cosiControllerNamespace)
+              - name: DEPLOYMENT
+                value: ($cosiControllerDeployment)
+    - name: restart-and-replace-deployment-pod
       try:
         - script:
             content: |
               set -eu
-              CANDIDATES="
-                container-object-storage-system container-object-storage-controller
-                objectstorage-provisioner-system objectstorage-provisioner-controller-manager
-              "
-              FOUND=false
-              set -- $CANDIDATES
-              while [ $# -gt 0 ]; do
-                NS=$1 ; DEPLOY=$2 ; shift 2
-                if kubectl get deployment "$DEPLOY" -n "$NS" >/dev/null 2>&1; then
-                  echo "Restarting $NS/$DEPLOY"
-                  kubectl rollout restart deployment/"$DEPLOY" -n "$NS"
-                  kubectl rollout status deployment/"$DEPLOY" -n "$NS" --timeout=60s
-                  FOUND=true
-                  break
-                fi
-              done
-              if [ "$FOUND" != "true" ]; then
-                echo "Could not find COSI controller deployment in any known namespace" >&2
+              SELECTOR=$(kubectl get "deployment/$DEPLOYMENT" -n "$DEPLOY_NAMESPACE" -o json |
+                jq -er '.spec.selector.matchLabels | to_entries | map("\(.key)=\(.value)") | join(",")')
+              pod_uid() {
+                kubectl get pods -n "$DEPLOY_NAMESPACE" -l "$SELECTOR" -o json | jq -er '
+                  [.items[] | select(.metadata.deletionTimestamp == null)] |
+                  if length == 1 then .[0].metadata.uid else error("expected one active deployment pod") end
+                '
+              }
+              BEFORE=$(pod_uid)
+              kubectl rollout restart "deployment/$DEPLOYMENT" -n "$DEPLOY_NAMESPACE"
+              kubectl rollout status "deployment/$DEPLOYMENT" -n "$DEPLOY_NAMESPACE" --timeout=60s
+              AFTER=$(pod_uid)
+              if [ "$BEFORE" = "$AFTER" ]; then
+                echo "The deployment's Pod was not replaced." >&2
                 exit 1
               fi
-
-    - name: existing-resources-remain-ready
+            env:
+              - name: DEPLOY_NAMESPACE
+                value: ($cosiControllerNamespace)
+              - name: DEPLOYMENT
+                value: ($cosiControllerDeployment)
+            timeout: 90s
+    - name: pre-restart-credentials-still-read-and-write
       try:
         - assert:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketClaim
               metadata:
                 name: claim
               status:
-                bucketReady: true
+                readyToUse: true
+                protocols: [S3]
+                (boundBucketName != null && boundBucketName != ''): true
         - assert:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketAccess
               metadata:
                 name: access
               status:
-                accessGranted: true
-
-    - name: new-provisioning-works-after-restart
+                (conditions[?type == 'Provisioned']):
+                  - status: "True"
+        - script:
+            content: |
+              set -eu
+              kubectl exec -n "$NAMESPACE" verifier -- /bin/sh -eu -c '
+                /usr/local/bin/entrypoint.sh get-object pre-restart pre-data
+                /usr/local/bin/entrypoint.sh put-object post-restart post-data
+                /usr/local/bin/entrypoint.sh get-object post-restart post-data
+                /usr/local/bin/entrypoint.sh delete-object pre-restart
+                /usr/local/bin/entrypoint.sh delete-object post-restart
+              '
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+    - name: new-claim-and-credentials-work-after-restart
       try:
         - apply:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketClaim
               metadata:
                 name: claim-new
               spec:
                 bucketClassName: ($bucketClassDefault)
-                protocols: [s3]
+                protocols: [S3]
         - assert:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketClaim
               metadata:
                 name: claim-new
               status:
-                bucketReady: true
-                (bucketName != ''): true
+                readyToUse: true
+                protocols: [S3]
+                (boundBucketName != null && boundBucketName != ''): true
         - apply:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketAccess
               metadata:
                 name: access-new
               spec:
-                bucketClaimName: claim-new
                 bucketAccessClassName: ($bucketAccessClassDefault)
-                credentialsSecretName: creds-new
+                protocol: S3
+                bucketClaims:
+                  - bucketClaimName: claim-new
+                    accessSecretName: creds-new
+                    accessModes:
+                      objectData: ReadOnly
         - assert:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketAccess
               metadata:
                 name: access-new
               status:
-                accessGranted: true
+                (conditions[?type == 'Provisioned']):
+                  - status: "True"
+        - create:
+            resource:
+              apiVersion: batch/v1
+              kind: Job
+              metadata:
+                name: verify-new-access
+              spec:
+                backoffLimit: 0
+                template:
+                  spec:
+                    restartPolicy: Never
+                    containers:
+                      - name: verifier
+                        image: ($verifierImage)
+                        imagePullPolicy: Never
+                        args: [head-bucket]
+                        volumeMounts:
+                          - name: creds
+                            mountPath: /conf
+                            readOnly: true
+                    volumes:
+                      - name: creds
+                        secret:
+                          secretName: creds-new
+        - assert:
+            resource:
+              apiVersion: batch/v1
+              kind: Job
+              metadata:
+                name: verify-new-access
+              status:
+                succeeded: 1
+      catch:
+        - podLogs:
+            tail: 80

@@ -44,7 +44,7 @@ install-chainsaw:
 	  echo "Installed. Make sure $$HOME/.local/bin is on your PATH." ; \
 	}
 
-# The main suite (25 tests) and the recovery suite (2 tests that restart
+# The main suite (27 tests) and the recovery suite (2 tests that restart
 # shared infrastructure) each run on their own kind cluster, so locally
 # `make test-e2e-all` parallelises them with `make -j2` and in CI they
 # map to two independent runners (`e2e-main`, `e2e-recovery`). Splitting
@@ -66,16 +66,7 @@ test-e2e-setup:
 	KIND_CLUSTER=$(KIND_CLUSTER) KUBECONFIG=$(E2E_KUBECONFIG) \
 	    ./test/chainsaw/setup.sh
 
-# CHAINSAW_PARALLEL defaults to nproc capped at 2. COSI controller v0.2.2
-# has optimistic-concurrency races when reconciling multiple BucketClaim/
-# BucketAccess objects in parallel ("Operation cannot be fulfilled ... the
-# object has been modified" loops, upstream #79/#227). Empirical runs on a
-# 24-core workstation: parallel 8 pushed three tests past the
-# BucketAccess status-ready assertion, parallel 4 still tripped tc-e-060
-# (multiple-bucketaccess-same-claim) on one run; parallel 2 is the highest
-# value we observe as reliably green. Single-core hosts fall through to
-# their nproc value. Raise the cap once the upstream controller stops
-# fighting itself on concurrent BucketAccess reconciles.
+# Keep concurrent reconciles within the budget of small CI runners.
 CHAINSAW_PARALLEL ?= $(shell n=$$(nproc 2>/dev/null || echo 2); if [ $$n -gt 2 ]; then echo 2; else echo $$n; fi)
 
 test-e2e: install-chainsaw

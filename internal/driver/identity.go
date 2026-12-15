@@ -19,7 +19,10 @@ func NewIdentityServer(driverName string) *IdentityServer {
 	return &IdentityServer{driverName: driverName}
 }
 
-// DriverGetInfo returns the driver name.
+// DriverGetInfo returns the driver name and supported object storage protocols.
 func (s *IdentityServer) DriverGetInfo(_ context.Context, _ *cosi.DriverGetInfoRequest) (*cosi.DriverGetInfoResponse, error) {
-	return &cosi.DriverGetInfoResponse{Name: s.driverName}, nil
+	return &cosi.DriverGetInfoResponse{
+		Name:               s.driverName,
+		SupportedProtocols: []*cosi.ObjectProtocol{{Type: cosi.ObjectProtocol_S3}},
+	}, nil
 }

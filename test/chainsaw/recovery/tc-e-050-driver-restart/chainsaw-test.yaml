@@ -14,59 +14,59 @@ spec:
       value: ($values.driverNamespace)
     - name: driverDeployment
       value: ($values.driverDeployment)
-  # A single long-running verifier Pod handles every PutObject/GetObject check
-  # via `kubectl exec`, instead of spawning a fresh Job per verification. Each
-  # Job/Pod cycle on kind costs ~8-15s, so the exec pattern saves ~40s across
-  # this test's three verification points.
   steps:
-    - name: create-stack
-      cleanup:
-        - script:
-            content: ../../cleanup.sh recovery $NAMESPACE $DRIVER_NS $DRIVER_DEPLOY
-            env:
-              - name: NAMESPACE
-                value: ($namespace)
-              - name: DRIVER_NS
-                value: ($driverNamespace)
-              - name: DRIVER_DEPLOY
-                value: ($driverDeployment)
+    - name: issue-credentials-and-write-before-restart
       try:
         - apply:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketClaim
               metadata:
                 name: claim
               spec:
                 bucketClassName: ($bucketClassDefault)
-                protocols: [s3]
+                protocols: [S3]
         - assert:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketClaim
               metadata:
                 name: claim
               status:
-                bucketReady: true
-                (bucketName != ''): true
+                readyToUse: true
+                protocols: [S3]
+                (boundBucketName != null && boundBucketName != ''): true
         - apply:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketAccess
               metadata:
                 name: access
               spec:
-                bucketClaimName: claim
                 bucketAccessClassName: ($bucketAccessClassDefault)
-                credentialsSecretName: creds
+                protocol: S3
+                bucketClaims:
+                  - bucketClaimName: claim
+                    accessSecretName: creds
+                    accessModes:
+                      objectData: ReadWrite
         - assert:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketAccess
               metadata:
                 name: access
               status:
-                accessGranted: true
+                (conditions[?type == 'Provisioned']):
+                  - status: "True"
+        - script:
+            content: |
+              kubectl get secret creds -n "$NAMESPACE" -o json |
+                    jq '{apiVersion, kind, metadata: {name: "creds-snapshot", namespace: .metadata.namespace}, type, data}' |
+                    kubectl create -f -
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
         - apply:
             resource:
               apiVersion: v1
@@ -79,105 +79,170 @@ spec:
                   - name: verifier
                     image: ($verifierImage)
                     imagePullPolicy: Never
-                    # Default entrypoint with no args runs "sleep infinity"
-                    # (idle mode), enabling kubectl exec reuse below.
-                    volumeMounts: [{ name: creds, mountPath: /conf }]
+                    args: [idle]
+                    volumeMounts:
+                      - name: creds
+                        mountPath: /conf
+                        readOnly: true
                 volumes:
                   - name: creds
                     secret:
-                      secretName: creds
-                      items: [{ key: BucketInfo, path: BucketInfo }]
+                      secretName: creds-snapshot
         - script:
-            content: kubectl wait --for=condition=ready pod/verifier -n $NAMESPACE --timeout=30s
+            content: |
+              set -eu
+              kubectl wait --for=condition=Ready pod/verifier -n "$NAMESPACE" --timeout=30s
+              kubectl exec -n "$NAMESPACE" verifier -- /usr/local/bin/entrypoint.sh put-object pre-restart pre-data
             env:
               - name: NAMESPACE
                 value: ($namespace)
+      cleanup:
         - script:
-            content: kubectl exec -n $NAMESPACE verifier -- /usr/local/bin/entrypoint.sh put-object pre-restart pre-data
+            content: ../../cleanup.sh "$NAMESPACE" "$DEPLOY_NAMESPACE" "$DEPLOYMENT"
             env:
               - name: NAMESPACE
                 value: ($namespace)
-
-    - name: restart-driver
+              - name: DEPLOY_NAMESPACE
+                value: ($driverNamespace)
+              - name: DEPLOYMENT
+                value: ($driverDeployment)
+    - name: restart-and-replace-deployment-pod
       try:
         - script:
             content: |
               set -eu
-              kubectl rollout restart deployment/$DEPLOY -n $DRIVER_NS
-              kubectl rollout status deployment/$DEPLOY -n $DRIVER_NS --timeout=60s
+              SELECTOR=$(kubectl get "deployment/$DEPLOYMENT" -n "$DEPLOY_NAMESPACE" -o json |
+                jq -er '.spec.selector.matchLabels | to_entries | map("\(.key)=\(.value)") | join(",")')
+              pod_uid() {
+                kubectl get pods -n "$DEPLOY_NAMESPACE" -l "$SELECTOR" -o json | jq -er '
+                  [.items[] | select(.metadata.deletionTimestamp == null)] |
+                  if length == 1 then .[0].metadata.uid else error("expected one active deployment pod") end
+                '
+              }
+              BEFORE=$(pod_uid)
+              kubectl rollout restart "deployment/$DEPLOYMENT" -n "$DEPLOY_NAMESPACE"
+              kubectl rollout status "deployment/$DEPLOYMENT" -n "$DEPLOY_NAMESPACE" --timeout=60s
+              AFTER=$(pod_uid)
+              if [ "$BEFORE" = "$AFTER" ]; then
+                echo "The deployment's Pod was not replaced." >&2
+                exit 1
+              fi
             env:
-              - name: DEPLOY
-                value: ($driverDeployment)
-              - name: DRIVER_NS
+              - name: DEPLOY_NAMESPACE
                 value: ($driverNamespace)
-
-    - name: existing-resources-still-ready
+              - name: DEPLOYMENT
+                value: ($driverDeployment)
+            timeout: 90s
+    - name: pre-restart-credentials-still-read-and-write
       try:
         - assert:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketClaim
               metadata:
                 name: claim
               status:
-                bucketReady: true
+                readyToUse: true
+                protocols: [S3]
+                (boundBucketName != null && boundBucketName != ''): true
         - assert:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketAccess
               metadata:
                 name: access
               status:
-                accessGranted: true
-
-    - name: existing-credentials-still-work-after-restart
-      try:
+                (conditions[?type == 'Provisioned']):
+                  - status: "True"
         - script:
-            content: kubectl exec -n $NAMESPACE verifier -- /usr/local/bin/entrypoint.sh put-object post-restart post-data
+            content: |
+              set -eu
+              kubectl exec -n "$NAMESPACE" verifier -- /bin/sh -eu -c '
+                /usr/local/bin/entrypoint.sh get-object pre-restart pre-data
+                /usr/local/bin/entrypoint.sh put-object post-restart post-data
+                /usr/local/bin/entrypoint.sh get-object post-restart post-data
+                /usr/local/bin/entrypoint.sh delete-object pre-restart
+                /usr/local/bin/entrypoint.sh delete-object post-restart
+              '
             env:
               - name: NAMESPACE
                 value: ($namespace)
-        - script:
-            content: kubectl exec -n $NAMESPACE verifier -- /usr/local/bin/entrypoint.sh get-object pre-restart pre-data
-            env:
-              - name: NAMESPACE
-                value: ($namespace)
-
-    - name: new-provisioning-works-after-restart
+    - name: new-claim-and-credentials-work-after-restart
       try:
         - apply:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketClaim
               metadata:
                 name: claim-new
               spec:
                 bucketClassName: ($bucketClassDefault)
-                protocols: [s3]
+                protocols: [S3]
         - assert:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketClaim
               metadata:
                 name: claim-new
               status:
-                bucketReady: true
-                (bucketName != ''): true
+                readyToUse: true
+                protocols: [S3]
+                (boundBucketName != null && boundBucketName != ''): true
         - apply:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketAccess
               metadata:
                 name: access-new
               spec:
-                bucketClaimName: claim-new
                 bucketAccessClassName: ($bucketAccessClassDefault)
-                credentialsSecretName: creds-new
+                protocol: S3
+                bucketClaims:
+                  - bucketClaimName: claim-new
+                    accessSecretName: creds-new
+                    accessModes:
+                      objectData: ReadOnly
         - assert:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketAccess
               metadata:
                 name: access-new
               status:
-                accessGranted: true
+                (conditions[?type == 'Provisioned']):
+                  - status: "True"
+        - create:
+            resource:
+              apiVersion: batch/v1
+              kind: Job
+              metadata:
+                name: verify-new-access
+              spec:
+                backoffLimit: 0
+                template:
+                  spec:
+                    restartPolicy: Never
+                    containers:
+                      - name: verifier
+                        image: ($verifierImage)
+                        imagePullPolicy: Never
+                        args: [head-bucket]
+                        volumeMounts:
+                          - name: creds
+                            mountPath: /conf
+                            readOnly: true
+                    volumes:
+                      - name: creds
+                        secret:
+                          secretName: creds-new
+        - assert:
+            resource:
+              apiVersion: batch/v1
+              kind: Job
+              metadata:
+                name: verify-new-access
+              status:
+                succeeded: 1
+      catch:
+        - podLogs:
+            tail: 80

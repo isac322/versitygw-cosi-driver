@@ -3,33 +3,76 @@ kind: Test
 metadata:
   name: tc-e-040-bucketclaim-nonexistent-class
 spec:
+  bindings:
+    - name: driverName
+      value: ($values.driverName)
   steps:
-    - name: create-claim-referencing-missing-class
+    - name: missing-class-is-reported-and-claim-recovers
+      bindings:
+        - name: className
+          value: (join('-', [$namespace, 'late-class']))
       try:
         - apply:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketClaim
               metadata:
                 name: claim
               spec:
-                bucketClassName: nonexistent-class
-                protocols: [s3]
-        # `error` asserts that the resource NEVER matches the given state
-        # within the step's error timeout. A BucketClaim whose BucketClass
-        # does not exist should never reach bucketReady=true.
-        - error:
+                bucketClassName: ($className)
+                protocols: [S3]
+        - assert:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketClaim
               metadata:
                 name: claim
               status:
-                bucketReady: true
-
-      cleanup:
+                readyToUse: false
+                (boundBucketName == null): true
+                error:
+                  (contains(message, 'not found') && contains(message, $className)): true
         - script:
-            content: ../../cleanup.sh full $NAMESPACE
+            content: kubectl get bucketclaim claim -n "$NAMESPACE" -o json
             env:
               - name: NAMESPACE
                 value: ($namespace)
+            outputs:
+              - name: claimUID
+                value: (json_parse($stdout).metadata.uid)
+        - error:
+            resource:
+              apiVersion: objectstorage.k8s.io/v1alpha2
+              kind: Bucket
+              metadata:
+                name: (join('-', ['bc', $claimUID]))
+        - apply:
+            resource:
+              apiVersion: objectstorage.k8s.io/v1alpha2
+              kind: BucketClass
+              metadata:
+                name: ($className)
+              spec:
+                driverName: ($driverName)
+                deletionPolicy: Delete
+        - assert:
+            resource:
+              apiVersion: objectstorage.k8s.io/v1alpha2
+              kind: BucketClaim
+              metadata:
+                name: claim
+              status:
+                readyToUse: true
+                protocols: [S3]
+                (boundBucketName != null && boundBucketName != ''): true
+      cleanup:
+        - script:
+            content: |
+              set -eu
+              ../../cleanup.sh "$NAMESPACE"
+              kubectl delete bucketclass "$CLASS_NAME" --ignore-not-found --wait=false
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: CLASS_NAME
+                value: (join('-', [$namespace, 'late-class']))

@@ -6,13 +6,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 
@@ -26,9 +24,25 @@ import (
 	"github.com/versity/versitygw/auth"
 )
 
+const defaultRegion = "us-east-1"
+
+var (
+	// ErrBucketAlreadyExists reports that the bucket already exists.
+	ErrBucketAlreadyExists = errors.New("bucket already exists")
+	// ErrNoSuchBucket reports that the bucket does not exist.
+	ErrNoSuchBucket = errors.New("bucket does not exist")
+	// ErrBucketNotEmpty reports that the bucket still contains objects.
+	ErrBucketNotEmpty = errors.New("bucket is not empty")
+	// ErrBucketOwnerMismatch reports that the bucket is owned by a different account than the admin access key.
+	ErrBucketOwnerMismatch = errors.New("bucket owner does not match the admin access key")
+	// ErrPolicyTooLarge reports that a bucket policy exceeds the API size limit.
+	ErrPolicyTooLarge = errors.New("bucket policy exceeds the size limit")
+)
+
 // Client communicates with versitygw via S3 API and Admin API.
 type Client struct {
 	s3Client      *s3.Client
+	s3Endpoint    string
 	adminEndpoint string
 	creds         aws.Credentials
 	httpClient    *http.Client
@@ -54,51 +68,17 @@ type apiErrorResponse struct {
 	Message string   `xml:"Message"`
 }
 
-// BucketPolicy is a JSON-serializable bucket policy structure.
-type BucketPolicy struct {
-	Version   string             `json:"Version"`
-	Statement []BucketPolicyStmt `json:"Statement"`
-}
-
-// BucketPolicyStmt represents a single statement in an S3 bucket policy.
-type BucketPolicyStmt struct {
-	Effect    string          `json:"Effect"`
-	Principal policyPrincipal `json:"Principal"`
-	Action    string          `json:"Action"`
-	Resource  []string        `json:"Resource"`
-}
-
-// policyPrincipal is a map of principal type to principal identifiers.
-// S3 may represent a single principal as a string or multiple as an array;
-// UnmarshalJSON normalizes both forms into []string.
-type policyPrincipal map[string][]string
-
-func (p *policyPrincipal) UnmarshalJSON(data []byte) error {
-	var multi map[string][]string
-	if json.Unmarshal(data, &multi) == nil {
-		*p = multi
-		return nil
-	}
-	var single map[string]string
-	if json.Unmarshal(data, &single) == nil {
-		result := make(policyPrincipal, len(single))
-		for k, v := range single {
-			result[k] = []string{v}
-		}
-		*p = result
-		return nil
-	}
-	return fmt.Errorf("cannot unmarshal principal: %s", string(data))
-}
-
 // NewClient creates a new versitygw client.
 // s3Endpoint is the S3 API endpoint, adminEndpoint is the Admin API endpoint.
 func NewClient(s3Endpoint, adminEndpoint, accessKey, secretKey string) *Client {
-	return NewClientWithRegion(s3Endpoint, adminEndpoint, accessKey, secretKey, "us-east-1")
+	return NewClientWithRegion(s3Endpoint, adminEndpoint, accessKey, secretKey, defaultRegion)
 }
 
 // NewClientWithRegion creates a new versitygw client with a specified region.
 func NewClientWithRegion(s3Endpoint, adminEndpoint, accessKey, secretKey, region string) *Client {
+	if region == "" {
+		region = defaultRegion
+	}
 	creds := aws.Credentials{
 		AccessKeyID:     accessKey,
 		SecretAccessKey: secretKey,
@@ -116,6 +96,7 @@ func NewClientWithRegion(s3Endpoint, adminEndpoint, accessKey, secretKey, region
 
 	return &Client{
 		s3Client:      s3Client,
+		s3Endpoint:    strings.TrimRight(s3Endpoint, "/"),
 		adminEndpoint: strings.TrimRight(adminEndpoint, "/"),
 		creds:         creds,
 		httpClient:    &http.Client{Timeout: 30 * time.Second},
@@ -123,198 +104,89 @@ func NewClientWithRegion(s3Endpoint, adminEndpoint, accessKey, secretKey, region
 	}
 }
 
-// CreateBucket creates a new S3 bucket.
+// CreateBucket creates a bucket or succeeds if the admin already owns it.
 func (c *Client) CreateBucket(ctx context.Context, name string) error {
-	input := &s3.CreateBucketInput{
-		Bucket: aws.String(name),
-	}
-	if c.region != "us-east-1" {
+	input := &s3.CreateBucketInput{Bucket: aws.String(name)}
+	if c.region != "" && c.region != defaultRegion {
 		input.CreateBucketConfiguration = &s3types.CreateBucketConfiguration{
 			LocationConstraint: s3types.BucketLocationConstraint(c.region),
 		}
 	}
 
 	_, err := c.s3Client.CreateBucket(ctx, input)
-	if err != nil {
-		// Idempotent: bucket already owned by us is OK
-		var owned *s3types.BucketAlreadyOwnedByYou
-		var exists *s3types.BucketAlreadyExists
-		if errors.As(err, &owned) || errors.As(err, &exists) {
-			return nil
-		}
-		if apiErr, ok := errors.AsType[smithy.APIError](err); ok {
-			code := apiErr.ErrorCode()
-			if code == "BucketAlreadyOwnedByYou" || code == "BucketAlreadyExists" {
-				return nil
-			}
-		}
-		return fmt.Errorf("create bucket %q: %w", name, err)
-	}
-	return nil
-}
-
-// DeleteBucket deletes an S3 bucket.
-func (c *Client) DeleteBucket(ctx context.Context, name string) error {
-	_, err := c.s3Client.DeleteBucket(ctx, &s3.DeleteBucketInput{
-		Bucket: aws.String(name),
-	})
-	if err != nil {
-		// Check both typed error and generic API error code
-		if _, ok := errors.AsType[*s3types.NoSuchBucket](err); ok {
-			return nil
-		}
-		var apiErr smithy.APIError
-		if errors.As(err, &apiErr) && apiErr.ErrorCode() == "NoSuchBucket" {
-			return nil
-		}
-		return fmt.Errorf("delete bucket %q: %w", name, err)
-	}
-	return nil
-}
-
-// GetBucketPolicy retrieves and parses the bucket policy.
-// Returns nil, nil if no policy exists.
-func (c *Client) GetBucketPolicy(ctx context.Context, bucket string) (*BucketPolicy, error) {
-	resp, err := c.s3Client.GetBucketPolicy(ctx, &s3.GetBucketPolicyInput{
-		Bucket: aws.String(bucket),
-	})
-	if err != nil {
-		var apiErr smithy.APIError
-		if errors.As(err, &apiErr) && apiErr.ErrorCode() == "NoSuchBucketPolicy" {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("get bucket policy for %q: %w", bucket, err)
-	}
-
-	var policy BucketPolicy
-	if err := json.Unmarshal([]byte(aws.ToString(resp.Policy)), &policy); err != nil {
-		return nil, fmt.Errorf("unmarshal bucket policy for %q: %w", bucket, err)
-	}
-	return &policy, nil
-}
-
-// PutBucketPolicy grants the specified principal full S3 access to the bucket.
-// If a policy already exists, the principal is merged into the existing statement.
-func (c *Client) PutBucketPolicy(ctx context.Context, bucket, principal string) error {
-	resource := []string{
-		"arn:aws:s3:::" + bucket,
-		fmt.Sprintf("arn:aws:s3:::%s/*", bucket),
-	}
-
-	existing, err := c.GetBucketPolicy(ctx, bucket)
-	if err != nil {
-		return err
-	}
-
-	if existing != nil {
-		merged := false
-		for i, stmt := range existing.Statement {
-			if stmt.Effect == "Allow" && stmt.Action == "s3:*" && slices.Equal(stmt.Resource, resource) {
-				if !slices.Contains(existing.Statement[i].Principal["AWS"], principal) {
-					existing.Statement[i].Principal["AWS"] = append(existing.Statement[i].Principal["AWS"], principal)
-				}
-				merged = true
-				break
-			}
-		}
-		if !merged {
-			existing.Statement = append(existing.Statement, BucketPolicyStmt{
-				Effect:    "Allow",
-				Principal: policyPrincipal{"AWS": {principal}},
-				Action:    "s3:*",
-				Resource:  resource,
-			})
-		}
-	} else {
-		existing = &BucketPolicy{
-			Version: "2012-10-17",
-			Statement: []BucketPolicyStmt{
-				{
-					Effect:    "Allow",
-					Principal: policyPrincipal{"AWS": {principal}},
-					Action:    "s3:*",
-					Resource:  resource,
-				},
-			},
-		}
-	}
-
-	policyJSON, err := json.Marshal(existing)
-	if err != nil {
-		return fmt.Errorf("marshal bucket policy: %w", err)
-	}
-
-	_, err = c.s3Client.PutBucketPolicy(ctx, &s3.PutBucketPolicyInput{
-		Bucket: aws.String(bucket),
-		Policy: aws.String(string(policyJSON)),
-	})
-	if err != nil {
-		return fmt.Errorf("put bucket policy for %q: %w", bucket, err)
-	}
-	return nil
-}
-
-// DeleteBucketPolicy removes the bucket policy.
-func (c *Client) DeleteBucketPolicy(ctx context.Context, bucket string) error {
-	_, err := c.s3Client.DeleteBucketPolicy(ctx, &s3.DeleteBucketPolicyInput{
-		Bucket: aws.String(bucket),
-	})
-	if err != nil {
-		return fmt.Errorf("delete bucket policy for %q: %w", bucket, err)
-	}
-	return nil
-}
-
-// RemoveBucketPolicyPrincipal removes a single principal from the bucket policy.
-// If no principals remain, the entire policy is deleted.
-// Returns nil if no policy exists (idempotent).
-func (c *Client) RemoveBucketPolicyPrincipal(ctx context.Context, bucket, principal string) error {
-	existing, err := c.GetBucketPolicy(ctx, bucket)
-	if err != nil {
-		return err
-	}
-	if existing == nil {
+	if err == nil {
 		return nil
 	}
-
-	var remaining []BucketPolicyStmt
-	for _, stmt := range existing.Statement {
-		principals := stmt.Principal["AWS"]
-		filtered := slices.DeleteFunc(slices.Clone(principals), func(p string) bool {
-			return p == principal
-		})
-		if len(filtered) > 0 {
-			stmt.Principal["AWS"] = filtered
-			remaining = append(remaining, stmt)
-		}
+	switch s3ErrorCode(err) {
+	case "BucketAlreadyOwnedByYou":
+		return nil
+	case "BucketAlreadyExists":
+		return fmt.Errorf("create bucket %q: %w: %w", name, ErrBucketAlreadyExists, err)
+	default:
+		return fmt.Errorf("create bucket %q: %w", name, err)
 	}
+}
 
-	if len(remaining) == 0 {
-		return c.DeleteBucketPolicy(ctx, bucket)
+// HeadBucket checks whether a bucket exists without changing it.
+func (c *Client) HeadBucket(ctx context.Context, name string) error {
+	_, err := c.s3Client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(name)})
+	if err == nil {
+		return nil
 	}
-
-	existing.Statement = remaining
-	policyJSON, err := json.Marshal(existing)
-	if err != nil {
-		return fmt.Errorf("marshal bucket policy: %w", err)
+	code := s3ErrorCode(err)
+	if code == "NotFound" || code == "NoSuchBucket" || s3StatusCode(err) == http.StatusNotFound {
+		return fmt.Errorf("head bucket %q: %w: %w", name, ErrNoSuchBucket, err)
 	}
+	return fmt.Errorf("head bucket %q: %w", name, err)
+}
 
-	_, err = c.s3Client.PutBucketPolicy(ctx, &s3.PutBucketPolicyInput{
-		Bucket: aws.String(bucket),
-		Policy: aws.String(string(policyJSON)),
+// DeleteBucket deletes an empty bucket owned by the admin. A missing bucket is a no-op.
+func (c *Client) DeleteBucket(ctx context.Context, name string) error {
+	_, err := c.s3Client.DeleteBucket(ctx, &s3.DeleteBucketInput{
+		Bucket:              aws.String(name),
+		ExpectedBucketOwner: aws.String(c.creds.AccessKeyID),
 	})
-	if err != nil {
-		return fmt.Errorf("update bucket policy for %q: %w", bucket, err)
+	if err == nil {
+		return nil
 	}
-	return nil
+	switch s3ErrorCode(err) {
+	case "NoSuchBucket":
+		return nil
+	case "BucketNotEmpty":
+		return fmt.Errorf("delete bucket %q: %w: %w", name, ErrBucketNotEmpty, err)
+	case "AccessDenied":
+		return fmt.Errorf("delete bucket %q: %w: %w", name, ErrBucketOwnerMismatch, err)
+	}
+	if s3StatusCode(err) == http.StatusForbidden {
+		return fmt.Errorf("delete bucket %q: %w: %w", name, ErrBucketOwnerMismatch, err)
+	}
+	return fmt.Errorf("delete bucket %q: %w", name, err)
+}
+
+func s3ErrorCode(err error) string {
+	if apiErr, ok := errors.AsType[smithy.APIError](err); ok {
+		return apiErr.ErrorCode()
+	}
+	return ""
+}
+
+func s3StatusCode(err error) int {
+	type httpError interface {
+		error
+		HTTPStatusCode() int
+	}
+	if respErr, ok := errors.AsType[httpError](err); ok {
+		return respErr.HTTPStatusCode()
+	}
+	return 0
 }
 
 // CreateUser creates a new user via the versitygw Admin API.
-func (c *Client) CreateUser(ctx context.Context, access, secret, role string) error {
+func (c *Client) CreateUser(ctx context.Context, access, secret string, role auth.Role) error {
 	account := auth.Account{
 		Access: access,
 		Secret: secret,
-		Role:   auth.Role(role),
+		Role:   role,
 	}
 
 	body, err := xml.Marshal(account)
@@ -335,6 +207,20 @@ func (c *Client) CreateUser(ctx context.Context, access, secret, role string) er
 		return c.parseAdminError(resp, "create user")
 	}
 	return nil
+}
+
+// GetUser retrieves an account and its stored secret from the Admin API.
+func (c *Client) GetUser(ctx context.Context, access string) (auth.Account, error) {
+	accounts, err := c.ListUsers(ctx)
+	if err != nil {
+		return auth.Account{}, fmt.Errorf("get user %q: %w", access, err)
+	}
+	for i := range accounts {
+		if accounts[i].Access == access {
+			return accounts[i], nil
+		}
+	}
+	return auth.Account{}, fmt.Errorf("get user %q: %w", access, auth.ErrNoSuchUser)
 }
 
 // DeleteUser deletes a user via the versitygw Admin API.
@@ -372,25 +258,6 @@ func (c *Client) ListUsers(ctx context.Context) ([]auth.Account, error) {
 		return nil, fmt.Errorf("decode list users response: %w", err)
 	}
 	return result.Accounts, nil
-}
-
-// ChangeBucketOwner changes the owner of a bucket via the versitygw Admin API.
-func (c *Client) ChangeBucketOwner(ctx context.Context, bucket, owner string) error {
-	params := map[string]string{
-		"bucket": bucket,
-		"owner":  owner,
-	}
-
-	resp, err := c.adminRequest(ctx, "/change-bucket-owner", params, nil)
-	if err != nil {
-		return fmt.Errorf("change bucket owner: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return c.parseAdminError(resp, "change bucket owner")
-	}
-	return nil
 }
 
 // ListBuckets lists all buckets with owner info via the versitygw Admin API.

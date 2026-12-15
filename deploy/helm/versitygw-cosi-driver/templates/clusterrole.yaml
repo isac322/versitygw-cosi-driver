@@ -7,28 +7,15 @@ metadata:
     {{- include "versitygw-cosi-driver.labels" . | nindent 4 }}
 rules:
   - apiGroups: ["objectstorage.k8s.io"]
-    resources:
-      - buckets
-      - bucketclaims
-      - bucketaccesses
-      - bucketaccessclasses
-    verbs: ["get", "list", "watch", "create", "update", "delete"]
+    resources: ["buckets", "bucketaccesses"]
+    verbs: ["get", "list", "watch", "update", "patch"]
   - apiGroups: ["objectstorage.k8s.io"]
-    resources:
-      - buckets/status
-      - bucketaccesses/status
-      - bucketclaims/status
+    resources: ["buckets/status", "bucketaccesses/status"]
     verbs: ["get", "update", "patch"]
-  - apiGroups: ["coordination.k8s.io"]
-    resources:
-      - leases
+  - apiGroups: ["objectstorage.k8s.io"]
+    resources: ["buckets/finalizers", "bucketaccesses/finalizers"]
+    verbs: ["update"]
+  - apiGroups: [""]
+    resources: ["secrets"]
     verbs: ["get", "list", "watch", "create", "update", "delete"]
-  - apiGroups: [""]
-    resources:
-      - secrets
-    verbs: ["get", "create", "update", "delete"]
-  - apiGroups: [""]
-    resources:
-      - events
-    verbs: ["create", "patch"]
 {{- end }}

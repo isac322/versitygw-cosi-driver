@@ -28,7 +28,7 @@ echo ">>> [1/9] Create kind cluster '$CLUSTER' (KUBECONFIG=$KUBECONFIG)"
 kind delete cluster --name "$CLUSTER" --kubeconfig "$KUBECONFIG" 2>/dev/null || true
 kind create cluster --name "$CLUSTER" --config "$SCRIPT_DIR/kind-config.yaml" --kubeconfig "$KUBECONFIG"
 
-echo ">>> [2/9] Install COSI controller (v0.2.2)"
+echo ">>> [2/9] Install COSI v1alpha2 CRDs and controller"
 "$SCRIPT_DIR/bootstrap/cosi-controller-install.sh"
 
 echo ">>> [3/9] Deploy VersityGW"
@@ -51,18 +51,12 @@ fi
 echo ">>> [5/9] Load driver image into kind"
 kind load docker-image "$DRIVER_IMAGE" --name "$CLUSTER"
 
-echo ">>> [6/9] Load verifier image into kind"
-# Default: pull the prebuilt image from GHCR (release-verifier.yaml workflow
-# publishes it on master changes under test/chainsaw/verifier/**). Falls back
-# to a local build if the pull fails (first run before the image exists, or
-# an offline developer environment). Override with VERIFIER_SRC=build to
-# force a rebuild regardless.
-VERIFIER_SRC="${VERIFIER_SRC:-ghcr.io/isac322/versitygw-cosi-driver/verifier:latest}"
-if [ "$VERIFIER_SRC" = "build" ] || ! docker pull "$VERIFIER_SRC" 2>/dev/null; then
-  [ "$VERIFIER_SRC" = "build" ] \
-    || echo ">>> pull '$VERIFIER_SRC' failed, building locally"
+echo ">>> [6/9] Build and load verifier image into kind"
+VERIFIER_SRC="${VERIFIER_SRC:-build}"
+if [ "$VERIFIER_SRC" = "build" ]; then
   docker build -t "$VERIFIER_IMAGE" "$SCRIPT_DIR/verifier"
 else
+  docker pull "$VERIFIER_SRC"
   docker tag "$VERIFIER_SRC" "$VERIFIER_IMAGE"
 fi
 kind load docker-image "$VERIFIER_IMAGE" --name "$CLUSTER"
@@ -93,7 +87,7 @@ kubectl apply -f "$SCRIPT_DIR/bootstrap/bucketclass-default.yaml"
 kubectl apply -f "$SCRIPT_DIR/bootstrap/bucketclass-retain.yaml"
 kubectl apply -f "$SCRIPT_DIR/bootstrap/bucketclass-invalid.yaml"
 kubectl apply -f "$SCRIPT_DIR/bootstrap/bucketaccessclass-default.yaml"
-kubectl apply -f "$SCRIPT_DIR/bootstrap/bucketaccessclass-iam.yaml"
+kubectl apply -f "$SCRIPT_DIR/bootstrap/bucketaccessclass-serviceaccount.yaml"
 
 echo ""
 echo "Cluster '$CLUSTER' is ready for Chainsaw tests."

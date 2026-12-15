@@ -3,66 +3,116 @@ kind: Test
 metadata:
   name: tc-e-006-bucketaccess-status-reflects-account-id
 spec:
-  # The COSI v1alpha1 sidecar populates Secret.data.BucketInfo with the
-  # driver-returned accountId under spec.secretS3.accessKeyID. BucketAccess
-  # status fields beyond accessGranted vary by sidecar version, so we assert
-  # on the Secret's BucketInfo contents as the authoritative signal.
   bindings:
     - name: bucketClassDefault
       value: ($values.bucketClassDefault)
     - name: bucketAccessClassDefault
       value: ($values.bucketAccessClassDefault)
   steps:
-    - name: create-claim-access-and-assert-credentials
+    - name: grant-status-matches-bucket-and-access-key
       try:
         - apply:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketClaim
               metadata:
                 name: claim
               spec:
                 bucketClassName: ($bucketClassDefault)
-                protocols: [s3]
+                protocols: [S3]
         - assert:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketClaim
               metadata:
                 name: claim
               status:
-                bucketReady: true
-                (bucketName != ''): true
+                readyToUse: true
+                protocols: [S3]
+                (boundBucketName != null && boundBucketName != ''): true
+        - script:
+            content: kubectl get bucketclaim claim -n "$NAMESPACE" -o json
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+            outputs:
+              - name: bucketName
+                value: (json_parse($stdout).status.boundBucketName)
+        - assert:
+            resource:
+              apiVersion: objectstorage.k8s.io/v1alpha2
+              kind: Bucket
+              metadata:
+                name: ($bucketName)
+              spec:
+                bucketClaimRef:
+                  namespace: ($namespace)
+                  name: claim
+              status:
+                bucketID: ($bucketName)
+                readyToUse: true
+                protocols: [S3]
+        - script:
+            content: kubectl get bucket "$BUCKET_NAME" -o json
+            env:
+              - name: BUCKET_NAME
+                value: ($bucketName)
+            outputs:
+              - name: bucketID
+                value: (json_parse($stdout).status.bucketID)
         - apply:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketAccess
               metadata:
                 name: access
               spec:
-                bucketClaimName: claim
                 bucketAccessClassName: ($bucketAccessClassDefault)
-                credentialsSecretName: creds
+                protocol: S3
+                bucketClaims:
+                  - bucketClaimName: claim
+                    accessSecretName: creds
+                    accessModes:
+                      objectData: ReadWrite
         - assert:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketAccess
               metadata:
                 name: access
               status:
-                accessGranted: true
+                (conditions[?type == 'Provisioned']):
+                  - status: "True"
+                accessedBuckets:
+                  - bucketName: ($bucketName)
+                    bucketID: ($bucketID)
+                    bucketClaimName: claim
         - script:
-            content: |
-              set -eu
-              BI=$(kubectl get secret creds -n $NAMESPACE -o jsonpath='{.data.BucketInfo}' | base64 -d)
-              echo "$BI" | jq -e '.spec.secretS3.accessKeyID != null and .spec.secretS3.accessKeyID != ""'
+            content: kubectl get bucketaccess access -n "$NAMESPACE" -o json
             env:
               - name: NAMESPACE
                 value: ($namespace)
-
+            outputs:
+              - name: accountID
+                value: (json_parse($stdout).status.accountID)
+              - name: accessUID
+                value: (json_parse($stdout).metadata.uid)
+        - script:
+            content: |
+              set -eu
+              test "$ACCOUNT_ID" = "ba-$ACCESS_UID"
+              kubectl get secret creds -n "$NAMESPACE" -o json |
+                jq -e --arg account "$ACCOUNT_ID" '(.data.AWS_ACCESS_KEY_ID | @base64d) == $account' >/dev/null
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: ACCOUNT_ID
+                value: ($accountID)
+              - name: ACCESS_UID
+                value: ($accessUID)
       cleanup:
         - script:
-            content: ../../cleanup.sh full $NAMESPACE
+            content: ../../cleanup.sh "$NAMESPACE"
             env:
               - name: NAMESPACE
                 value: ($namespace)

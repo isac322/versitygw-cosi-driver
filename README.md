@@ -10,115 +10,186 @@
 
 This driver implements COSI for [VersityGW](https://github.com/versity/versitygw), an open-source S3-compatible gateway that can front POSIX filesystems, Ceph, and other backends. If you're running VersityGW and want to manage buckets and per-app credentials through Kubernetes CRs instead of scripts or Terraform, this is the glue.
 
-> **Status**: Alpha. Works and is tested, but COSI itself is at `v1alpha1`. Expect breaking changes between minor versions.
+> **Experimental:** This driver supports COSI `v1alpha2` only. Upstream has not released `v1alpha2`; the controller and sidecar use staging images built from commit [`07d69f3`](https://github.com/kubernetes-sigs/container-object-storage-interface/commit/07d69f32f25c36f3cc3b732212ae87b653231e59).
 
 ## What it does
 
-Apply a `BucketClaim` CR, and the driver creates the bucket on VersityGW. Apply a `BucketAccess` CR, and it creates a dedicated IAM user with a scoped bucket policy, then drops the credentials into a Secret. Delete the CRs, and everything gets cleaned up.
+A `BucketClaim` provisions a bucket or binds to an existing one. A `BucketAccess` provisions an IAM user with a scoped policy for one or more claimed buckets and writes the connection details and credentials to Kubernetes Secrets. Multiple apps can share a bucket without sharing credentials.
 
-Multiple apps can share a bucket with independent access. Revoking one app's access doesn't affect others.
-
-The driver talks to VersityGW over two APIs: the standard S3 API for bucket operations, and the VersityGW Admin API for user and policy management.
+Deleting a `BucketAccess` revokes that user's credentials. Deleting a claim for an empty bucket removes the bucket under the `Delete` policy or leaves it in place under `Retain`.
 
 ## Compatibility
 
 | Component | Versions |
 |-----------|----------|
-| Kubernetes | 1.25+ (COSI requires 1.25) |
-| COSI Controller | v0.2.x |
-| VersityGW | 1.0.8+ (IAM and Admin API must be enabled; integration-tested against 1.12.x) |
-| Helm | 3.x |
+| Kubernetes | 1.32+ for the [CEL format library](https://kubernetes.io/docs/reference/using-api/cel/#kubernetes-format-library); the E2E suite targets kind `v1.36.1` |
+| COSI CRDs | `objectstorage.k8s.io/v1alpha2` from `07d69f3` |
+| COSI controller | `gcr.io/k8s-staging-sig-storage/objectstorage-controller:v20261214-controllerv0.2.0-rc1-397-g07d69f3` |
+| COSI sidecar | `gcr.io/k8s-staging-sig-storage/objectstorage-sidecar:v20261214-controllerv0.2.0-rc1-397-g07d69f3` |
+| VersityGW | v1.12.0 is the integration test target; IAM and Admin API must be enabled |
+| Helm | 3.x or later (for Helm installs) |
 
 ## Quick Start
 
 You need a running VersityGW instance with IAM enabled (`--iam-dir`) and the Admin API enabled (`--admin-port`). The driver needs network access to both endpoints from inside the cluster.
 
-### 1. Install the COSI Controller
+### 1. Install the COSI CRDs and controller
+
+Use a cluster without an existing COSI installation. These manifests contain the upstream CRDs and controller from `07d69f3`, with the controller image set to the matching staging build.
 
 ```bash
-kubectl create -k 'https://github.com/kubernetes-sigs/container-object-storage-interface//?ref=v0.2.2'
+COSI_BOOTSTRAP=https://raw.githubusercontent.com/isac322/versitygw-cosi-driver/app-v0.8.0-rc.1/test/chainsaw/bootstrap
+
+kubectl apply --server-side -f "$COSI_BOOTSTRAP/cosi-v1alpha2-07d69f3-crds.yaml"
+kubectl wait --for=condition=Established --timeout=60s \
+  crd/bucketaccessclasses.objectstorage.k8s.io \
+  crd/bucketaccesses.objectstorage.k8s.io \
+  crd/bucketclaims.objectstorage.k8s.io \
+  crd/bucketclasses.objectstorage.k8s.io \
+  crd/buckets.objectstorage.k8s.io
+
+kubectl apply -f "$COSI_BOOTSTRAP/cosi-v1alpha2-07d69f3-controller.yaml"
+kubectl rollout status deployment/container-object-storage-controller \
+  -n container-object-storage-system --timeout=120s
 ```
 
-### 2. Install the Driver
+### 2. Install the driver
 
-The driver needs access to VersityGW's root credentials. If you installed VersityGW with its Helm chart (e.g. release name `versitygw`), it already created a Secret named `versitygw-versitygw-credentials` containing `rootAccessKeyId` and `rootSecretAccessKey`. Just point the driver at it:
+In the namespace where you install the driver, provide a Secret with the VersityGW root credentials under `rootAccessKeyId` and `rootSecretAccessKey`. The examples use `default` and assume the VersityGW endpoints are `http://versitygw:7070` (S3) and `http://versitygw:7071` (Admin).
 
-#### Helm (VersityGW installed via Helm)
+#### Helm
+
+If the VersityGW Helm release is named `versitygw`, point the driver at the Secret created by that chart:
 
 ```bash
 helm install versitygw-cosi-driver \
   oci://ghcr.io/isac322/charts/versitygw-cosi-driver \
+  --version 0.6.0-rc.1 \
+  --namespace default \
   --set driver.name=versitygw.cosi.dev \
   --set versitygw.credentials.secretName=versitygw-versitygw-credentials
 ```
 
-If you're running VersityGW outside of Helm, create the Secret manually first:
-
-```bash
-kubectl create secret generic versitygw-root-credentials \
-  --from-literal=rootAccessKeyId=YOUR_ACCESS_KEY \
-  --from-literal=rootSecretAccessKey=YOUR_SECRET_KEY
-
-helm install versitygw-cosi-driver \
-  oci://ghcr.io/isac322/charts/versitygw-cosi-driver \
-  --set driver.name=versitygw.cosi.dev \
-  --set versitygw.credentials.secretName=versitygw-root-credentials
-```
+If VersityGW uses a different credentials Secret, set `versitygw.credentials.secretName` to that name. To use the default name, create `versitygw-root-credentials` and omit the Secret name override. Set `versitygw.s3Endpoint` and `versitygw.adminEndpoint` if your endpoints differ from the defaults.
 
 #### Kustomize
 
+Provide the Secret `versitygw-root-credentials` in `default`. For example, create it from two files containing the credentials with no trailing newline:
+
 ```bash
-kubectl apply -k 'https://github.com/isac322/versitygw-cosi-driver/deploy/kustomize/default/?ref=app-v0.5.0'
+kubectl create secret generic versitygw-root-credentials -n default \
+  --from-file=rootAccessKeyId=/path/to/root-access-key \
+  --from-file=rootSecretAccessKey=/path/to/root-secret-key
+
+kubectl apply -n default -k 'https://github.com/isac322/versitygw-cosi-driver/deploy/kustomize/default?ref=app-v0.8.0-rc.1'
 ```
 
-### 4. Create a Bucket
+Use an overlay to change the endpoints or the Secret reference.
+
+### 3. Create a bucket
+
+Both installers create the following classes by default. If you need another policy, create a class with a new name; class specs are immutable. Leave `spec.parameters` unset because the driver rejects non-empty class parameters.
 
 ```yaml
-apiVersion: objectstorage.k8s.io/v1alpha1
+apiVersion: objectstorage.k8s.io/v1alpha2
+kind: BucketClass
+metadata:
+  name: versitygw
+spec:
+  driverName: versitygw.cosi.dev
+  deletionPolicy: Delete
+---
+apiVersion: objectstorage.k8s.io/v1alpha2
+kind: BucketAccessClass
+metadata:
+  name: versitygw
+spec:
+  driverName: versitygw.cosi.dev
+  authenticationType: Key
+  multiBucketAccess: MultipleBuckets
+```
+
+Apply this claim as `bucketclaim.yaml`:
+
+```yaml
+apiVersion: objectstorage.k8s.io/v1alpha2
 kind: BucketClaim
 metadata:
   name: my-bucket
   namespace: default
 spec:
   bucketClassName: versitygw
-  protocols:
-    - s3
+  protocols: [S3]
 ```
 
 ```bash
-$ kubectl get bucketclaim my-bucket
-NAME        BUCKET CLASS   BUCKET READY   AGE
-my-bucket   versitygw      true           30s
+kubectl apply -f bucketclaim.yaml
+kubectl wait -n default --for=jsonpath='{.status.readyToUse}'=true \
+  bucketclaim/my-bucket --timeout=60s
 ```
 
-### 5. Get Credentials
+For dynamic provisioning, the Kubernetes `Bucket` name and the physical S3 bucket name are both `bc-<claimUID>`. `BucketClaim.status.boundBucketName` identifies the Kubernetes object; `Bucket.status.bucketID` identifies the S3 bucket.
+
+### 4. Get credentials
+
+Apply this access request as `bucketaccess.yaml`. The driver supports `Key` authentication only; it does not support COSI `ServiceAccount` authentication.
 
 ```yaml
-apiVersion: objectstorage.k8s.io/v1alpha1
+apiVersion: objectstorage.k8s.io/v1alpha2
 kind: BucketAccess
 metadata:
   name: my-bucket-access
   namespace: default
 spec:
-  bucketClaimName: my-bucket
   bucketAccessClassName: versitygw
-  credentialsSecretName: my-bucket-credentials
-  protocol: s3
+  protocol: S3
+  bucketClaims:
+    - bucketClaimName: my-bucket
+      accessSecretName: my-bucket-credentials
+      accessModes:
+        objectData: ReadWrite
 ```
-
-This creates an IAM user on VersityGW, attaches a bucket policy, and writes the credentials to a Secret:
 
 ```bash
-$ kubectl get secret my-bucket-credentials -o jsonpath='{.data}' | jq 'map_values(@base64d)'
-{
-  "accessKeyID": "ba-a1b2c3d4",
-  "accessSecretKey": "...",
-  "endpoint": "http://versitygw:7070",
-  "region": "us-east-1"
-}
+kubectl apply -f bucketaccess.yaml
+kubectl wait -n default --for=condition=Provisioned \
+  bucketaccess/my-bucket-access --timeout=60s
 ```
 
-Your app can mount this Secret and talk to VersityGW directly.
+Use `Provisioned=True` to check access readiness with this sidecar build. The sidecar writes these keys to `my-bucket-credentials`:
+
+| Secret key | Value |
+|------------|-------|
+| `BUCKET_NAME` | S3 bucket name |
+| `AWS_ENDPOINT_URL` | VersityGW S3 endpoint |
+| `AWS_DEFAULT_REGION` | S3 region |
+| `AWS_S3_ADDRESSING_STYLE` | `path` |
+| `AWS_ACCESS_KEY_ID` | Provisioned IAM user's access key ID |
+| `AWS_SECRET_ACCESS_KEY` | Provisioned IAM user's secret access key |
+
+Add this to the application container spec:
+
+```yaml
+envFrom:
+  - secretRef:
+      name: my-bucket-credentials
+```
+
+Configure the S3 client for path-style addressing. For example, with the AWS CLI run `aws configure set default.s3.addressing_style "$AWS_S3_ADDRESSING_STYLE"`; the CLI does not apply the environment variable on its own.
+
+To access multiple buckets with one grant, add one `bucketClaims` entry and a unique `accessSecretName` per claim. The Secrets share one key pair and carry different bucket names. Mount them separately instead of merging their environment variables.
+
+### Access modes
+
+Each `bucketClaims` entry must set at least one access mode. Modes are independent across categories and buckets. `ReadWrite` combines `ReadOnly` and `WriteOnly`; an omitted category grants no actions.
+
+| Category | `ReadOnly` | `WriteOnly` |
+|----------|------------|-------------|
+| `objectData` | Read objects, versions, and incomplete uploads; list objects, versions, multipart uploads, and upload parts | Upload and delete objects or versions; abort multipart uploads |
+| `objectMetadata` | Read tags, retention, and legal holds; read attributes when `objectData` also grants reads | Write or delete tags; set retention and legal holds |
+| `bucketMetadata` | Read tags, versioning, CORS, object lock, ownership controls, ACL, and location | Set tags, versioning, CORS, and object lock |
+
+The driver never grants bucket creation or deletion, bucket policy or ACL writes, or listing all buckets. Some S3 operations require permissions from more than one category. Use `spec.disallowedBucketAccessModes` on a `BucketAccessClass` to forbid specific modes by category.
 
 ## Configuration
 
@@ -135,9 +206,13 @@ Key parameters are listed below. See [`values.yaml`](deploy/helm/versitygw-cosi-
 | `versitygw.credentials.secretName` | Admin credentials Secret name | `versitygw-root-credentials` |
 | `driver.image.repository` | Driver container image | `ghcr.io/isac322/versitygw-cosi-driver` |
 | `driver.image.tag` | Image tag (defaults to chart appVersion) | `""` |
-| `sidecar.extraArgs` | Extra arguments for COSI sidecar (e.g. `["--v=5"]`) | `[]` |
+| `sidecar.extraArgs` | Extra arguments for COSI sidecar (e.g. `["--zap-log-level=debug"]`) | `[]` |
 | `bucketClass.create` | Create a default BucketClass | `true` |
 | `bucketAccessClass.create` | Create a default BucketAccessClass | `true` |
+| `bucketAccessClass.multiBucketAccess` | Allow one claim (`SingleBucket`) or multiple claims (`MultipleBuckets`) per grant | `MultipleBuckets` |
+| `bucketAccessClass.disallowedBucketAccessModes` | Lists of forbidden access modes by category | `{}` |
+
+Sidecar leader election is off by default. If you add `--leader-elect` to its arguments, grant its ServiceAccount access to Leases in the sidecar's namespace.
 
 ### Environment Variables
 
@@ -154,19 +229,57 @@ Key parameters are listed below. See [`values.yaml`](deploy/helm/versitygw-cosi-
 
 ```mermaid
 graph LR
-    BC[BucketClaim] --> CC[COSI Controller]
-    BA[BucketAccess] --> CC
-    CC --> CS[COSI Sidecar]
-    CS -- gRPC / Unix Socket --> D[versitygw-cosi-driver]
-    D -- S3 API --> VGW[VersityGW]
-    D -- Admin API --> VGW
+    Claim[BucketClaim] --> Controller[COSI controller]
+    Access[BucketAccess] --> Controller
+    Controller --> Resources[Bucket and BucketAccess]
+    Resources --> Sidecar[COSI sidecar]
+    Sidecar -- gRPC over Unix socket --> Driver[VersityGW COSI driver]
+    Sidecar --> Secrets[Access Secrets]
+    Driver -- S3 API --> VGW[VersityGW]
+    Driver -- Admin API --> VGW
 ```
 
-The driver runs as a Deployment with two containers: the driver itself (implements the COSI gRPC `Provisioner` and `Identity` services) and the standard [objectstorage-sidecar](https://github.com/kubernetes-sigs/container-object-storage-interface) that bridges Kubernetes CRs to gRPC calls. They communicate over a shared Unix socket.
+The controller binds claims and resolves access requests. The sidecar watches the resulting `Bucket` and `BucketAccess` resources. It calls `DriverGetInfo` to discover the driver name and S3 support.
 
-When you create a `BucketClaim`, the COSI controller dispatches to the sidecar, which calls `DriverCreateBucket` on the driver. The driver validates the name and creates the bucket on VersityGW via S3 API.
+- For dynamic buckets, the sidecar stores the ID returned by `DriverGenerateBucketId`, then calls `DriverCreateBucket`. For a static bucket, it calls `DriverGetBucket` with the existing S3 bucket name. `DriverDeleteBucket` deletes an empty bucket when the deletion policy calls for it.
+- For access, the sidecar stores the account ID returned by `DriverGenerateBucketAccessId`, then calls `DriverGrantBucketAccess` with the per-bucket modes. The driver creates a user through the VersityGW Admin API and updates each bucket policy through the S3 API. The sidecar writes the returned details to Secrets. `DriverRevokeBucketAccess` removes the user's policy entries and deletes the user.
 
-When you create a `BucketAccess`, the same path calls `DriverGrantBucketAccess`. The driver creates an IAM user via the Admin API, attaches a bucket policy granting that user access, and returns the credentials to Kubernetes.
+The driver updates bucket policies with a read-modify-write operation. Run only one driver replica per managed VersityGW instance. The provided Deployments use `Recreate` so updates do not run two replicas at once.
+
+## Migrating from v1alpha1
+
+If you need to keep the previous COSI API, use app `0.7.x` and chart `0.5.x` from the [`release-0.7`](https://github.com/isac322/versitygw-cosi-driver/tree/release-0.7) branch. There is no in-place upgrade: the two API versions share CRD names and there is no conversion. Do not overwrite or delete the old CRDs as an upgrade step.
+
+To keep the bucket data, re-import it into a separate cluster running the new stack:
+
+1. Inventory the old claims and grants across namespaces, map each claim to its actual S3 bucket name, and verify backups of the data. Quiesce application writes before moving access.
+2. On the old cluster, verify `spec.deletionPolicy: Retain` on each `Bucket` you plan to keep; changing the class does not update existing buckets. Revoke old `BucketAccess` grants while the old controller and driver are still running, and verify their credentials no longer work.
+3. On the new cluster, apply a `Bucket` and `BucketClaim` like the example below. Set `existingBucketID` to the actual S3 bucket name and `existingBucketName` to the Kubernetes `Bucket` name. Do not copy old status, UIDs, finalizers, or credential Secrets.
+4. Wait for the new claim to become ready, create new grants, and update applications to use the new Secrets. Verify that the applications can read the retained data before resuming writes and retiring the old stack.
+
+```yaml
+apiVersion: objectstorage.k8s.io/v1alpha2
+kind: Bucket
+metadata:
+  name: imported-bucket
+spec:
+  driverName: versitygw.cosi.dev
+  deletionPolicy: Retain
+  existingBucketID: actual-s3-bucket-name
+  protocols: [S3]
+  bucketClaimRef:
+    namespace: default
+    name: imported-claim
+---
+apiVersion: objectstorage.k8s.io/v1alpha2
+kind: BucketClaim
+metadata:
+  name: imported-claim
+  namespace: default
+spec:
+  existingBucketName: imported-bucket
+  protocols: [S3]
+```
 
 ## How does this compare to other approaches?
 
@@ -190,7 +303,24 @@ Check that the COSI controller is running (`kubectl get pods -A | grep objectsto
 VersityGW needs IAM enabled. Pass `--iam-dir` when starting VersityGW, or set `iam.enabled=true` in the VersityGW Helm chart.
 
 **Access denied after granting:**
-Make sure the admin credentials Secret exists with valid keys, and that the admin account has permission to create users and set bucket policies.
+Check that the grant is `Provisioned=True` and that its access modes cover the operation. If the grant has not provisioned, check its conditions and the driver's admin credentials.
+
+## Known issues
+
+With COSI controller commit `07d69f3`, deleting a `BucketClaim` while a
+`BucketAccess` still references it can leave the claim `Terminating` after
+the access is gone. Once all referencing `BucketAccess` objects are gone,
+add and remove the controller's access-reference annotation to requeue the
+claim. Set `namespace` and `claim` to the affected claim's namespace and name:
+
+```bash
+kubectl annotate -n "$namespace" "bucketclaim/$claim" \
+  objectstorage.k8s.io/has-bucketaccess-references= --overwrite &&
+kubectl annotate -n "$namespace" "bucketclaim/$claim" \
+  objectstorage.k8s.io/has-bucketaccess-references-
+```
+
+Leave the claim's finalizers in place.
 
 ## Contributing
 
@@ -199,7 +329,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, testing, and PR gu
 ## Related Projects
 
 - [VersityGW](https://github.com/versity/versitygw) - S3-compatible gateway for POSIX, Ceph, and other backends
-- [COSI Specification](https://github.com/kubernetes-sigs/container-object-storage-interface/tree/master/proto) - Container Object Storage Interface spec (proto)
+- [COSI Specification](https://github.com/kubernetes-sigs/container-object-storage-interface/tree/07d69f32f25c36f3cc3b732212ae87b653231e59/proto) - Container Object Storage Interface spec (proto)
 - [COSI Controller](https://github.com/kubernetes-sigs/container-object-storage-interface) - Reference COSI controller
 
 ## Adopters

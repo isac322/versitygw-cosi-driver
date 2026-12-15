@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# E2E cluster diagnostics. Invoked before teardown when tests fail, so that
-# transient CI failures (e.g. upstream COSI controller races) can be
-# root-caused from cluster state that would otherwise be lost after the
-# kind cluster is deleted.
+# Capture cluster state after an E2E failure and before kind teardown.
 set +e
 export KUBECONFIG="${KUBECONFIG:-$(pwd)/.e2e-kubeconfig}"
 
@@ -17,6 +14,10 @@ kubectl get events -A --sort-by=.lastTimestamp | tail -100
 
 echo '=== all jobs ==='
 kubectl get jobs -A
+
+echo '=== COSI resource status ==='
+kubectl get bucketclaims,bucketaccesses -A -o yaml
+kubectl get buckets -o yaml
 
 echo '=== describe non-Running/non-Succeeded pods ==='
 kubectl get pods -A --field-selector=status.phase!=Running,status.phase!=Succeeded \

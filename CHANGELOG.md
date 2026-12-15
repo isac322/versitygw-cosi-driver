@@ -7,8 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+This release supports COSI `v1alpha2` only. Clusters on COSI `v1alpha1` should
+stay on app 0.7.x and chart 0.5.x (branch `release-0.7`). There is no in-place
+upgrade; see the README for the migration steps.
+
+### Added
+
+- COSI `v1alpha2` support: `DriverGenerateBucketId`, `DriverGetBucket` for
+  static provisioning of existing buckets, and `DriverGenerateBucketAccessId`.
+- Multi-bucket access: one BucketAccess can grant a single credential to
+  several buckets.
+- Per-bucket access modes. Object data, object metadata, and bucket metadata
+  are mapped to scoped S3 policy actions, and `ANY` grants nothing.
+
 ### Changed
 
+- **Breaking:** the driver speaks the COSI `v1alpha2` gRPC API and no longer
+  works with the `v1alpha1` sidecar. The Helm chart and Kustomize manifests
+  now use `objectstorage.k8s.io/v1alpha2` classes and pin the upstream staging
+  sidecar built from COSI commit `07d69f3`, since `v1alpha2` has no upstream
+  release yet.
+- Access Secrets now hold flat keys (`BUCKET_NAME`, `AWS_ENDPOINT_URL`,
+  `AWS_DEFAULT_REGION`, `AWS_S3_ADDRESSING_STYLE`, `AWS_ACCESS_KEY_ID`,
+  `AWS_SECRET_ACCESS_KEY`) instead of the `v1alpha1` JSON document.
+- Bucket policies grant only the actions the requested access modes need.
+  Before, they granted `s3:*`. Statements the driver did not create are kept
+  unchanged.
+- Bucket and account IDs are derived from the names that COSI requests, so
+  retries reuse the same bucket and credentials.
+- Deleting a bucket owned by another account fails with `InvalidArgument`.
+  Revoking access never deletes an account outside the driver's `ba` namespace
+  or one with a role other than `user`.
+- The sidecar ClusterRole is narrowed to Buckets, BucketAccesses, and Secrets.
+  Deployments use the `Recreate` strategy because bucket policy updates are
+  serialized inside one driver process.
+- The Chainsaw E2E suite runs against the upstream `v1alpha2` CRDs and
+  controller on Kubernetes v1.36.1.
 - Bumped `github.com/versity/versitygw` from v1.11.0 to v1.12.0. The `auth`
   package exports and Admin API routes this driver uses are unchanged.
 - Pinned the integration tests and the Chainsaw bootstrap image to VersityGW
