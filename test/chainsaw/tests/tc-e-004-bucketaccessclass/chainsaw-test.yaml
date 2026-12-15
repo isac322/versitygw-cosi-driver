@@ -4,24 +4,26 @@ metadata:
   name: tc-e-004-bucketaccessclass-creation
 spec:
   bindings:
-    - name: bucketAccessClassDefault
-      value: ($values.bucketAccessClassDefault)
     - name: driverName
       value: ($values.driverName)
+    - name: bucketAccessClassDefault
+      value: ($values.bucketAccessClassDefault)
   steps:
-    - name: assert-bucketaccessclass-exists
+    - name: default-access-class-supports-multiple-buckets
       try:
         - assert:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketAccessClass
               metadata:
                 name: ($bucketAccessClassDefault)
-              driverName: ($driverName)
-              authenticationType: Key
+              spec:
+                driverName: ($driverName)
+                authenticationType: Key
+                multiBucketAccess: MultipleBuckets
       cleanup:
         - script:
-            content: ../../cleanup.sh simple $NAMESPACE
+            content: ../../cleanup.sh "$NAMESPACE"
             env:
               - name: NAMESPACE
                 value: ($namespace)

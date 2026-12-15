@@ -15,62 +15,80 @@ spec:
     - name: rootSecretKey
       value: ($values.rootSecretKey)
   steps:
-    - name: create-stack
+    - name: pod-writes-an-object-visible-to-admin
       try:
         - apply:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketClaim
               metadata:
                 name: claim
               spec:
                 bucketClassName: ($bucketClassDefault)
-                protocols: [s3]
+                protocols: [S3]
         - assert:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketClaim
               metadata:
                 name: claim
               status:
-                bucketReady: true
-                (bucketName != ''): true
+                readyToUse: true
+                protocols: [S3]
+                (boundBucketName != null && boundBucketName != ''): true
+            outputs:
+              - name: bucketName
+                value: (status.boundBucketName)
+              - name: claimUID
+                value: (metadata.uid)
+        - assert:
+            resource:
+              apiVersion: objectstorage.k8s.io/v1alpha2
+              kind: Bucket
+              metadata:
+                name: ($bucketName)
+              spec:
+                bucketClaimRef:
+                  namespace: ($namespace)
+                  name: claim
+                  uid: ($claimUID)
+              status:
+                bucketID: ($bucketName)
+                readyToUse: true
+                protocols: [S3]
+            outputs:
+              - name: bucketID
+                value: (status.bucketID)
         - apply:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketAccess
               metadata:
                 name: access
               spec:
-                bucketClaimName: claim
                 bucketAccessClassName: ($bucketAccessClassDefault)
-                credentialsSecretName: creds
+                protocol: S3
+                bucketClaims:
+                  - bucketClaimName: claim
+                    accessSecretName: creds
+                    accessModes:
+                      objectData: WriteOnly
         - assert:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketAccess
               metadata:
                 name: access
               status:
-                accessGranted: true
-
-      cleanup:
-        - script:
-            content: ../../cleanup.sh full $NAMESPACE
-            env:
-              - name: NAMESPACE
-                value: ($namespace)
-
-    - name: pod-put-object
-      try:
+                (conditions[?type == 'Provisioned']):
+                  - status: "True"
         - create:
             resource:
               apiVersion: batch/v1
               kind: Job
               metadata:
-                name: user-put
+                name: put-from-pod
               spec:
-                ttlSecondsAfterFinished: 60
                 backoffLimit: 0
                 template:
                   spec:
@@ -81,40 +99,28 @@ spec:
                         imagePullPolicy: Never
                         args: [put-object, test-put-key, test-put-value]
                         volumeMounts:
-                          - { name: creds, mountPath: /conf }
+                          - name: creds
+                            mountPath: /conf
+                            readOnly: true
                     volumes:
                       - name: creds
                         secret:
                           secretName: creds
-                          items:
-                            - { key: BucketInfo, path: BucketInfo }
         - assert:
             resource:
               apiVersion: batch/v1
               kind: Job
               metadata:
-                name: user-put
+                name: put-from-pod
               status:
                 succeeded: 1
-
-    - name: admin-verifies-object-exists
-      try:
-        - script:
-            content: |
-              set -eu
-              BUCKET=$(kubectl get bucketclaim claim -n $NAMESPACE -o jsonpath='{.status.bucketName}')
-              kubectl create configmap bucket-info -n $NAMESPACE --from-literal=name="$BUCKET"
-            env:
-              - name: NAMESPACE
-                value: ($namespace)
         - create:
             resource:
               apiVersion: batch/v1
               kind: Job
               metadata:
-                name: admin-head-object
+                name: verify-pod-write
               spec:
-                ttlSecondsAfterFinished: 60
                 backoffLimit: 0
                 template:
                   spec:
@@ -123,23 +129,32 @@ spec:
                       - name: verifier
                         image: ($verifierImage)
                         imagePullPolicy: Never
-                        command: [/usr/local/bin/admin.sh]
-                        args: [head-object, $(BUCKET_NAME), test-put-key]
+                        command: [/bin/sh, -eu, -c]
+                        args:
+                          - |
+                              /usr/local/bin/admin.sh get-object "$BUCKET_NAME" test-put-key test-put-value
+                              /usr/local/bin/admin.sh delete-object "$BUCKET_NAME" test-put-key
                         env:
                           - name: ROOT_ACCESS_KEY
                             value: ($rootAccessKey)
                           - name: ROOT_SECRET_KEY
                             value: ($rootSecretKey)
                           - name: BUCKET_NAME
-                            valueFrom:
-                              configMapKeyRef:
-                                name: bucket-info
-                                key: name
+                            value: ($bucketID)
         - assert:
             resource:
               apiVersion: batch/v1
               kind: Job
               metadata:
-                name: admin-head-object
+                name: verify-pod-write
               status:
                 succeeded: 1
+      catch:
+        - podLogs:
+            tail: 80
+      cleanup:
+        - script:
+            content: ../../cleanup.sh "$NAMESPACE"
+            env:
+              - name: NAMESPACE
+                value: ($namespace)

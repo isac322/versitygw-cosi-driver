@@ -1,124 +1,82 @@
 #!/bin/sh
-# User-credentials verifier. Reads BucketInfo from a mounted COSI Secret and
-# performs the requested S3 operation. Exits 0 on success, non-zero on failure.
-#
-# Usage: entrypoint.sh [<op> [args...]]
-#
-# Ops:
-#   (no op) | idle                          # long-running idle (for kubectl exec)
-#   head-bucket
-#   put-object <key> <data>
-#   get-object <key> <expected-content>
-#   list-objects <expected-key> [expected-key ...]
-#   expect-403 <op> [args...]              # inner op must fail with HTTP 403
-#   expect-nosuchbucket <op> [args...]     # inner op must fail with NoSuchBucket
-#   extract-access-key                     # write accessKeyID to /output/access-key
+# Run S3 operations using the flat COSI Secret mounted at /conf.
 set -eu
 
-# Idle mode: start the container as a long-running shim so recovery tests can
-# reuse it via `kubectl exec` instead of spawning a fresh Job per verification.
-# BucketInfo is re-parsed on each exec invocation below, so it doesn't need to
-# exist at container start time in this mode.
-case "${1:-}" in
-  ""|idle)
-    exec sleep infinity
-    ;;
+OP="${1:-idle}"
+case "$OP" in
+  idle) exec sleep infinity ;;
 esac
+shift
 
-BI="${BUCKETINFO_PATH:-/conf/BucketInfo}"
-
-if [ ! -f "$BI" ]; then
-  echo "BucketInfo not found at $BI" >&2
-  exit 64
-fi
-
-ACCESS=$(jq -r '.spec.secretS3.accessKeyID' "$BI")
-SECRET=$(jq -r '.spec.secretS3.accessSecretKey' "$BI")
-ENDPOINT=$(jq -r '.spec.secretS3.endpoint' "$BI")
-REGION=$(jq -r '.spec.secretS3.region' "$BI")
-BUCKET=$(jq -r '.spec.bucketName' "$BI")
-
-if [ -z "$REGION" ] || [ "$REGION" = "null" ]; then
-  REGION="us-east-1"
-fi
-
-export AWS_ACCESS_KEY_ID="$ACCESS"
-export AWS_SECRET_ACCESS_KEY="$SECRET"
-export AWS_DEFAULT_REGION="$REGION"
-
-OP="${1:-}"
-shift || true
-
-expect_error_pattern() {
-  PATTERN="$1"; shift
-  # $@ is the inner op + its args.
-  set +e
-  ERR=$("$0" "$@" 2>&1 >/tmp/expect.out)
-  RC=$?
-  set -e
-  if [ "$RC" -eq 0 ]; then
-    echo "expected failure matching /$PATTERN/ but inner op succeeded" >&2
-    cat /tmp/expect.out >&2 || true
+expect_error() {
+  CODE="$1"
+  shift
+  if ERR=$("$0" "$@" 2>&1); then
+    echo "Expected $CODE from $1, but the operation succeeded." >&2
     exit 4
   fi
-  # Match against combined stderr (ERR captured) and stdout (/tmp/expect.out).
-  if echo "$ERR" | grep -qE "$PATTERN"; then
-    exit 0
+  if ! printf '%s\n' "$ERR" | grep -Fq "An error occurred ($CODE)"; then
+    printf 'Expected %s from %s, got:\n%s\n' "$CODE" "$1" "$ERR" >&2
+    exit 5
   fi
-  if cat /tmp/expect.out 2>/dev/null | grep -qE "$PATTERN"; then
-    exit 0
+}
+
+case "$OP" in
+  expect-denied) expect_error AccessDenied "$@"; exit ;;
+  expect-revoked) expect_error InvalidAccessKeyId "$@"; exit ;;
+esac
+
+# Read the mount on each invocation so a running Pod can be reused via exec.
+CONF="${COSI_SECRET_DIR:-/conf}"
+for KEY in BUCKET_NAME AWS_ENDPOINT_URL AWS_DEFAULT_REGION AWS_S3_ADDRESSING_STYLE AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do
+  if [ ! -s "$CONF/$KEY" ]; then
+    echo "Missing or empty COSI Secret key: $KEY" >&2
+    exit 1
   fi
-  echo "expected failure matching /$PATTERN/ but got:" >&2
-  echo "--stderr--" >&2 ; echo "$ERR" >&2
-  echo "--stdout--" >&2 ; cat /tmp/expect.out >&2 || true
-  exit 5
+  export "$KEY=$(cat "$CONF/$KEY")"
+done
+if [ "$AWS_S3_ADDRESSING_STYLE" != path ]; then
+  echo 'Expected AWS_S3_ADDRESSING_STYLE=path.' >&2
+  exit 1
+fi
+
+s3() {
+  aws s3api --endpoint-url "$AWS_ENDPOINT_URL" "$@" --bucket "$BUCKET_NAME"
 }
 
 case "$OP" in
   head-bucket)
-    aws s3api head-bucket --endpoint-url "$ENDPOINT" --bucket "$BUCKET"
+    s3 head-bucket
     ;;
   put-object)
-    KEY="${1:?usage: put-object <key> <data>}"
-    DATA="${2:?usage: put-object <key> <data>}"
-    echo -n "$DATA" > /tmp/body
-    aws s3api put-object --endpoint-url "$ENDPOINT" --bucket "$BUCKET" --key "$KEY" --body /tmp/body
+    BODY=$(mktemp)
+    trap 'rm -f "$BODY"' EXIT
+    printf '%s' "$2" > "$BODY"
+    s3 put-object --key "$1" --body "$BODY"
     ;;
   get-object)
-    KEY="${1:?usage: get-object <key> <expected-content>}"
-    EXPECTED="${2:?usage: get-object <key> <expected-content>}"
-    aws s3api get-object --endpoint-url "$ENDPOINT" --bucket "$BUCKET" --key "$KEY" /tmp/got
-    ACTUAL=$(cat /tmp/got)
-    if [ "$ACTUAL" != "$EXPECTED" ]; then
-      echo "content mismatch: got='$ACTUAL' want='$EXPECTED'" >&2
+    BODY=$(mktemp)
+    trap 'rm -f "$BODY"' EXIT
+    s3 get-object --key "$1" "$BODY" >/dev/null
+    jq -eRs --arg want "$2" '. == $want' "$BODY" >/dev/null || {
+      echo "Unexpected content for object $1." >&2
       exit 2
-    fi
+    }
     ;;
   list-objects)
-    OUT=$(aws s3api list-objects-v2 --endpoint-url "$ENDPOINT" --bucket "$BUCKET" --query 'Contents[].Key' --output text)
-    for key in "$@"; do
-      echo "$OUT" | tr '\t' '\n' | grep -qx "$key" || {
-        echo "missing key: $key; got: $OUT" >&2
+    KEYS=$(s3 list-objects-v2 --query 'Contents[].Key' --output text)
+    for KEY in "$@"; do
+      printf '%s\n' "$KEYS" | tr '\t' '\n' | grep -Fxq -- "$KEY" || {
+        echo "ListObjectsV2 did not return $KEY." >&2
         exit 3
       }
     done
     ;;
-  expect-403)
-    # VersityGW may return 403 AccessDenied/Forbidden, but also
-    # SignatureDoesNotMatch, InvalidAccessKeyId, or XAdminNoSuchUser after
-    # account deletion. Accept any authentication/authorization failure.
-    expect_error_pattern 'AccessDenied|403|Forbidden|SignatureDoesNotMatch|InvalidAccessKeyId|XAdminNoSuchUser|InvalidAccessKeyID|NotAuthorized|401' "$@"
-    ;;
-  expect-nosuchbucket)
-    expect_error_pattern 'NoSuchBucket|404|Not Found' "$@"
-    ;;
-  extract-access-key)
-    mkdir -p /output
-    printf '%s' "$ACCESS" > /output/access-key
+  delete-object)
+    s3 delete-object --key "$1"
     ;;
   *)
-    echo "unknown user-mode op: '$OP'" >&2
-    echo "see $0 header for usage" >&2
+    echo "Unknown verifier operation: $OP" >&2
     exit 64
     ;;
 esac

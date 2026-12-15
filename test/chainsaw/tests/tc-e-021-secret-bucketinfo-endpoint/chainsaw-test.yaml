@@ -3,101 +3,105 @@ kind: Test
 metadata:
   name: tc-e-021-secret-bucketinfo-endpoint
 spec:
-  # Decodes Secret.data.BucketInfo and asserts presence of endpoint + bucketName
-  # via a Job running jq. Mirrors the upstream COSI Chainsaw pattern of using
-  # a validator container rather than native base64 decoding in assertions.
   bindings:
     - name: bucketClassDefault
       value: ($values.bucketClassDefault)
     - name: bucketAccessClassDefault
       value: ($values.bucketAccessClassDefault)
-    - name: verifierImage
-      value: ($values.verifierImage)
+    - name: s3Endpoint
+      value: ($values.s3Endpoint)
+    - name: s3Region
+      value: ($values.s3Region)
   steps:
-    - name: create-stack
+    - name: flat-secret-identifies-the-bound-s3-bucket
       try:
         - apply:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketClaim
               metadata:
                 name: claim
               spec:
                 bucketClassName: ($bucketClassDefault)
-                protocols: [s3]
+                protocols: [S3]
         - assert:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketClaim
               metadata:
                 name: claim
               status:
-                bucketReady: true
-                (bucketName != ''): true
+                readyToUse: true
+                protocols: [S3]
+                (boundBucketName != null && boundBucketName != ''): true
+            outputs:
+              - name: bucketName
+                value: (status.boundBucketName)
+              - name: claimUID
+                value: (metadata.uid)
+        - assert:
+            resource:
+              apiVersion: objectstorage.k8s.io/v1alpha2
+              kind: Bucket
+              metadata:
+                name: ($bucketName)
+              spec:
+                bucketClaimRef:
+                  namespace: ($namespace)
+                  name: claim
+                  uid: ($claimUID)
+              status:
+                bucketID: ($bucketName)
+                readyToUse: true
+                protocols: [S3]
+            outputs:
+              - name: bucketID
+                value: (status.bucketID)
         - apply:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketAccess
               metadata:
                 name: access
               spec:
-                bucketClaimName: claim
                 bucketAccessClassName: ($bucketAccessClassDefault)
-                credentialsSecretName: creds
+                protocol: S3
+                bucketClaims:
+                  - bucketClaimName: claim
+                    accessSecretName: creds
+                    accessModes:
+                      objectData: ReadWrite
         - assert:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketAccess
               metadata:
                 name: access
               status:
-                accessGranted: true
-
-      cleanup:
+                (conditions[?type == 'Provisioned']):
+                  - status: "True"
         - script:
-            content: ../../cleanup.sh full $NAMESPACE
+            content: |
+              kubectl get secret creds -n "$NAMESPACE" -o json |
+                jq -e --arg bucket "$BUCKET_NAME" --arg endpoint "$S3_ENDPOINT" --arg region "$S3_REGION" '
+                  .data | (has("BucketInfo") | not)
+                    and (.BUCKET_NAME | @base64d) == $bucket
+                    and (.AWS_ENDPOINT_URL | @base64d) == $endpoint
+                    and (.AWS_DEFAULT_REGION | @base64d) == $region
+                    and (.AWS_S3_ADDRESSING_STYLE | @base64d) == "path"
+                ' >/dev/null
             env:
               - name: NAMESPACE
                 value: ($namespace)
-
-    - name: validate-bucketinfo-fields
-      try:
-        - create:
-            resource:
-              apiVersion: batch/v1
-              kind: Job
-              metadata:
-                name: validate-endpoint
-              spec:
-                ttlSecondsAfterFinished: 60
-                backoffLimit: 0
-                template:
-                  spec:
-                    restartPolicy: Never
-                    containers:
-                      - name: validator
-                        image: ($verifierImage)
-                        imagePullPolicy: Never
-                        command: [/bin/sh, -c]
-                        args:
-                          - |
-                            set -eu
-                            BI=/conf/BucketInfo
-                            jq -e '.spec.secretS3.endpoint != null and .spec.secretS3.endpoint != ""' "$BI"
-                            jq -e '.spec.bucketName != null and .spec.bucketName != ""' "$BI"
-                        volumeMounts:
-                          - { name: creds, mountPath: /conf }
-                    volumes:
-                      - name: creds
-                        secret:
-                          secretName: creds
-                          items:
-                            - { key: BucketInfo, path: BucketInfo }
-        - assert:
-            resource:
-              apiVersion: batch/v1
-              kind: Job
-              metadata:
-                name: validate-endpoint
-              status:
-                succeeded: 1
+              - name: BUCKET_NAME
+                value: ($bucketID)
+              - name: S3_ENDPOINT
+                value: ($s3Endpoint)
+              - name: S3_REGION
+                value: ($s3Region)
+      cleanup:
+        - script:
+            content: ../../cleanup.sh "$NAMESPACE"
+            env:
+              - name: NAMESPACE
+                value: ($namespace)

@@ -13,80 +13,54 @@ spec:
     - name: rootSecretKey
       value: ($values.rootSecretKey)
   steps:
-    - name: create-claim
+    - name: delete-policy-removes-bucket-from-kubernetes-and-s3
       try:
         - apply:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketClaim
               metadata:
                 name: claim
               spec:
                 bucketClassName: ($bucketClassDefault)
-                protocols: [s3]
+                protocols: [S3]
         - assert:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
+              apiVersion: objectstorage.k8s.io/v1alpha2
               kind: BucketClaim
               metadata:
                 name: claim
               status:
-                bucketReady: true
-                (bucketName != ''): true
-
-      cleanup:
-        - script:
-            content: ../../cleanup.sh full $NAMESPACE
-            env:
-              - name: NAMESPACE
-                value: ($namespace)
-
-    - name: capture-bucket-name-then-delete
-      try:
-        - script:
-            content: |
-              set +e
-              BUCKET=$(kubectl get bucketclaim claim -n $NAMESPACE -o jsonpath='{.status.bucketName}')
-              kubectl create configmap bucket-info -n $NAMESPACE --from-literal=name="$BUCKET"
-              # Request deletion; the controller normally drives DeleteBucket
-              # through the finalizer in a few seconds. Under parallel load the
-              # controller can stall (upstream #79, #227), so after a short
-              # grace period we strip the finalizer unconditionally — the
-              # admin-cleanup step below removes the orphan S3 bucket either
-              # way. The `error:` assertion that follows waits for the
-              # Kubernetes-side deletion to actually complete.
-              kubectl delete bucketclaim claim -n $NAMESPACE --wait=false
-              sleep 3
-              kubectl patch bucketclaim claim -n $NAMESPACE --type=merge \
-                -p '{"metadata":{"finalizers":null}}' 2>/dev/null || true
-              exit 0
-            env:
-              - name: NAMESPACE
-                value: ($namespace)
-        - error:
+                readyToUse: true
+                protocols: [S3]
+                (boundBucketName != null && boundBucketName != ''): true
+            outputs:
+              - name: bucketName
+                value: (status.boundBucketName)
+        - assert:
             resource:
-              apiVersion: objectstorage.k8s.io/v1alpha1
-              kind: BucketClaim
+              apiVersion: objectstorage.k8s.io/v1alpha2
+              kind: Bucket
               metadata:
-                name: claim
-
-    # NOTE: "bucket gone from VersityGW" assertion is intentionally omitted.
-    # Under parallel load, the COSI v0.2.2 controller fails to drive the
-    # DriverDeleteBucket RPC within the test's time budget (upstream #79),
-    # so we fall back to finalizer-strip above which bypasses the RPC.
-    # Result: the Kubernetes BucketClaim is gone (verified above), but the
-    # S3 bucket remains in VersityGW. Rather than make this test flaky, we
-    # scope it to the K8s-side deletion and clean up the orphan bucket below.
-    - name: admin-cleanup-orphan-bucket
-      try:
+                name: ($bucketName)
+              spec:
+                bucketClaimRef:
+                  namespace: ($namespace)
+                  name: claim
+              status:
+                bucketID: ($bucketName)
+                readyToUse: true
+                protocols: [S3]
+            outputs:
+              - name: bucketID
+                value: (status.bucketID)
         - create:
             resource:
               apiVersion: batch/v1
               kind: Job
               metadata:
-                name: admin-delete-bucket
+                name: head-before-delete
               spec:
-                ttlSecondsAfterFinished: 60
                 backoffLimit: 0
                 template:
                   spec:
@@ -96,22 +70,77 @@ spec:
                         image: ($verifierImage)
                         imagePullPolicy: Never
                         command: [/usr/local/bin/admin.sh]
-                        args: [delete-bucket-by-name, $(BUCKET_NAME)]
+                        args: [head-bucket-by-name, $(BUCKET_NAME)]
                         env:
                           - name: ROOT_ACCESS_KEY
                             value: ($rootAccessKey)
                           - name: ROOT_SECRET_KEY
                             value: ($rootSecretKey)
                           - name: BUCKET_NAME
-                            valueFrom:
-                              configMapKeyRef:
-                                name: bucket-info
-                                key: name
+                            value: ($bucketID)
         - assert:
             resource:
               apiVersion: batch/v1
               kind: Job
               metadata:
-                name: admin-delete-bucket
+                name: head-before-delete
               status:
                 succeeded: 1
+        - script:
+            content: kubectl delete bucketclaim claim -n "$NAMESPACE" --wait=false
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+        - error:
+            resource:
+              apiVersion: objectstorage.k8s.io/v1alpha2
+              kind: BucketClaim
+              metadata:
+                name: claim
+        - error:
+            resource:
+              apiVersion: objectstorage.k8s.io/v1alpha2
+              kind: Bucket
+              metadata:
+                name: ($bucketName)
+        - create:
+            resource:
+              apiVersion: batch/v1
+              kind: Job
+              metadata:
+                name: head-after-delete
+              spec:
+                backoffLimit: 0
+                template:
+                  spec:
+                    restartPolicy: Never
+                    containers:
+                      - name: verifier
+                        image: ($verifierImage)
+                        imagePullPolicy: Never
+                        command: [/usr/local/bin/admin.sh]
+                        args: [head-bucket-not-found, $(BUCKET_NAME)]
+                        env:
+                          - name: ROOT_ACCESS_KEY
+                            value: ($rootAccessKey)
+                          - name: ROOT_SECRET_KEY
+                            value: ($rootSecretKey)
+                          - name: BUCKET_NAME
+                            value: ($bucketID)
+        - assert:
+            resource:
+              apiVersion: batch/v1
+              kind: Job
+              metadata:
+                name: head-after-delete
+              status:
+                succeeded: 1
+      catch:
+        - podLogs:
+            tail: 80
+      cleanup:
+        - script:
+            content: ../../cleanup.sh "$NAMESPACE"
+            env:
+              - name: NAMESPACE
+                value: ($namespace)

@@ -1,0 +1,322 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: tc-e-063-multi-bucket-modes
+spec:
+  bindings:
+    - name: bucketClassDefault
+      value: ($values.bucketClassDefault)
+    - name: bucketAccessClassDefault
+      value: ($values.bucketAccessClassDefault)
+    - name: verifierImage
+      value: ($values.verifierImage)
+    - name: rootAccessKey
+      value: ($values.rootAccessKey)
+    - name: rootSecretKey
+      value: ($values.rootSecretKey)
+  steps:
+    - name: one-account-has-distinct-modes-on-two-buckets
+      try:
+        - apply:
+            resource:
+              apiVersion: objectstorage.k8s.io/v1alpha2
+              kind: BucketClaim
+              metadata:
+                name: claim-read
+              spec:
+                bucketClassName: ($bucketClassDefault)
+                protocols: [S3]
+        - apply:
+            resource:
+              apiVersion: objectstorage.k8s.io/v1alpha2
+              kind: BucketClaim
+              metadata:
+                name: claim-write
+              spec:
+                bucketClassName: ($bucketClassDefault)
+                protocols: [S3]
+        - assert:
+            resource:
+              apiVersion: objectstorage.k8s.io/v1alpha2
+              kind: BucketClaim
+              metadata:
+                name: claim-read
+              status:
+                readyToUse: true
+                protocols: [S3]
+                (boundBucketName != null && boundBucketName != ''): true
+            outputs:
+              - name: readBucket
+                value: (status.boundBucketName)
+        - assert:
+            resource:
+              apiVersion: objectstorage.k8s.io/v1alpha2
+              kind: BucketClaim
+              metadata:
+                name: claim-write
+              status:
+                readyToUse: true
+                protocols: [S3]
+                (boundBucketName != null && boundBucketName != ''): true
+            outputs:
+              - name: writeBucket
+                value: (status.boundBucketName)
+        - assert:
+            resource:
+              apiVersion: objectstorage.k8s.io/v1alpha2
+              kind: Bucket
+              metadata:
+                name: ($readBucket)
+              spec:
+                bucketClaimRef:
+                  namespace: ($namespace)
+                  name: claim-read
+              status:
+                bucketID: ($readBucket)
+                readyToUse: true
+                protocols: [S3]
+            outputs:
+              - name: readBucketID
+                value: (status.bucketID)
+        - assert:
+            resource:
+              apiVersion: objectstorage.k8s.io/v1alpha2
+              kind: Bucket
+              metadata:
+                name: ($writeBucket)
+              spec:
+                bucketClaimRef:
+                  namespace: ($namespace)
+                  name: claim-write
+              status:
+                bucketID: ($writeBucket)
+                readyToUse: true
+                protocols: [S3]
+            outputs:
+              - name: writeBucketID
+                value: (status.bucketID)
+        - create:
+            resource:
+              apiVersion: batch/v1
+              kind: Job
+              metadata:
+                name: seed-read-only-bucket
+              spec:
+                backoffLimit: 0
+                template:
+                  spec:
+                    restartPolicy: Never
+                    containers:
+                      - name: verifier
+                        image: ($verifierImage)
+                        imagePullPolicy: Never
+                        command: [/usr/local/bin/admin.sh]
+                        args: [put-object, $(READ_BUCKET), read-probe, read-probe-data]
+                        env:
+                          - name: ROOT_ACCESS_KEY
+                            value: ($rootAccessKey)
+                          - name: ROOT_SECRET_KEY
+                            value: ($rootSecretKey)
+                          - name: READ_BUCKET
+                            value: ($readBucketID)
+        - assert:
+            resource:
+              apiVersion: batch/v1
+              kind: Job
+              metadata:
+                name: seed-read-only-bucket
+              status:
+                succeeded: 1
+        - apply:
+            resource:
+              apiVersion: objectstorage.k8s.io/v1alpha2
+              kind: BucketAccess
+              metadata:
+                name: access
+              spec:
+                bucketAccessClassName: ($bucketAccessClassDefault)
+                protocol: S3
+                bucketClaims:
+                  - bucketClaimName: claim-read
+                    accessSecretName: creds-read
+                    accessModes:
+                      objectData: ReadOnly
+                  - bucketClaimName: claim-write
+                    accessSecretName: creds-write
+                    accessModes:
+                      objectData: WriteOnly
+        - assert:
+            resource:
+              apiVersion: objectstorage.k8s.io/v1alpha2
+              kind: BucketAccess
+              metadata:
+                name: access
+              status:
+                (conditions[?type == 'Provisioned']):
+                  - status: "True"
+            outputs:
+              - name: accountID
+                value: (status.accountID)
+        - script:
+            content: |
+              kubectl get secrets creds-read creds-write -n "$NAMESPACE" -o json |
+                jq -e --arg read "$READ_BUCKET" --arg write "$WRITE_BUCKET" --arg account "$ACCOUNT_ID" '
+                  (.items[] | select(.metadata.name == "creds-read").data) as $r |
+                  (.items[] | select(.metadata.name == "creds-write").data) as $w |
+                  ($r.BUCKET_NAME | @base64d) == $read and ($w.BUCKET_NAME | @base64d) == $write and $read != $write
+                  and ($r.AWS_ACCESS_KEY_ID | @base64d) == $account and $r.AWS_ACCESS_KEY_ID == $w.AWS_ACCESS_KEY_ID
+                  and ($r.AWS_SECRET_ACCESS_KEY // "") != "" and $r.AWS_SECRET_ACCESS_KEY == $w.AWS_SECRET_ACCESS_KEY
+                ' >/dev/null
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+              - name: READ_BUCKET
+                value: ($readBucketID)
+              - name: WRITE_BUCKET
+                value: ($writeBucketID)
+              - name: ACCOUNT_ID
+                value: ($accountID)
+        - create:
+            resource:
+              apiVersion: batch/v1
+              kind: Job
+              metadata:
+                name: check-read-write-modes
+              spec:
+                backoffLimit: 0
+                template:
+                  spec:
+                    restartPolicy: Never
+                    containers:
+                      - name: verifier
+                        image: ($verifierImage)
+                        imagePullPolicy: Never
+                        command: [/bin/sh, -eu, -c]
+                        args:
+                          - |
+                              COSI_SECRET_DIR=/conf/read /usr/local/bin/entrypoint.sh get-object read-probe read-probe-data
+                              COSI_SECRET_DIR=/conf/read /usr/local/bin/entrypoint.sh expect-denied put-object denied-key denied-data
+                              COSI_SECRET_DIR=/conf/write /usr/local/bin/entrypoint.sh put-object write-probe write-probe-data
+                              COSI_SECRET_DIR=/conf/write /usr/local/bin/entrypoint.sh expect-denied get-object write-probe write-probe-data
+                        volumeMounts:
+                          - name: read
+                            mountPath: /conf/read
+                            readOnly: true
+                          - name: write
+                            mountPath: /conf/write
+                            readOnly: true
+                    volumes:
+                      - name: read
+                        secret:
+                          secretName: creds-read
+                      - name: write
+                        secret:
+                          secretName: creds-write
+        - assert:
+            resource:
+              apiVersion: batch/v1
+              kind: Job
+              metadata:
+                name: check-read-write-modes
+              status:
+                succeeded: 1
+        - create:
+            resource:
+              apiVersion: batch/v1
+              kind: Job
+              metadata:
+                name: verify-write-and-remove-probe-objects
+              spec:
+                backoffLimit: 0
+                template:
+                  spec:
+                    restartPolicy: Never
+                    containers:
+                      - name: verifier
+                        image: ($verifierImage)
+                        imagePullPolicy: Never
+                        command: [/bin/sh, -eu, -c]
+                        args:
+                          - |
+                              /usr/local/bin/admin.sh get-object "$WRITE_BUCKET" write-probe write-probe-data
+                              /usr/local/bin/admin.sh delete-object "$READ_BUCKET" read-probe
+                              /usr/local/bin/admin.sh delete-object "$WRITE_BUCKET" write-probe
+                        env:
+                          - name: ROOT_ACCESS_KEY
+                            value: ($rootAccessKey)
+                          - name: ROOT_SECRET_KEY
+                            value: ($rootSecretKey)
+                          - name: READ_BUCKET
+                            value: ($readBucketID)
+                          - name: WRITE_BUCKET
+                            value: ($writeBucketID)
+        - assert:
+            resource:
+              apiVersion: batch/v1
+              kind: Job
+              metadata:
+                name: verify-write-and-remove-probe-objects
+              status:
+                succeeded: 1
+        - script:
+            content: kubectl delete bucketaccess access -n "$NAMESPACE" --wait=false
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+        - error:
+            resource:
+              apiVersion: objectstorage.k8s.io/v1alpha2
+              kind: BucketAccess
+              metadata:
+                name: access
+        - script:
+            content: kubectl wait --for=delete secret/creds-read -n "$NAMESPACE" --timeout=50s
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+        - script:
+            content: kubectl wait --for=delete secret/creds-write -n "$NAMESPACE" --timeout=50s
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+        - create:
+            resource:
+              apiVersion: batch/v1
+              kind: Job
+              metadata:
+                name: multi-bucket-user-removed
+              spec:
+                backoffLimit: 0
+                template:
+                  spec:
+                    restartPolicy: Never
+                    containers:
+                      - name: verifier
+                        image: ($verifierImage)
+                        imagePullPolicy: Never
+                        command: [/usr/local/bin/admin.sh]
+                        args: [assert-user-absent, $(ACCOUNT_ID)]
+                        env:
+                          - name: ROOT_ACCESS_KEY
+                            value: ($rootAccessKey)
+                          - name: ROOT_SECRET_KEY
+                            value: ($rootSecretKey)
+                          - name: ACCOUNT_ID
+                            value: ($accountID)
+        - assert:
+            resource:
+              apiVersion: batch/v1
+              kind: Job
+              metadata:
+                name: multi-bucket-user-removed
+              status:
+                succeeded: 1
+      catch:
+        - podLogs:
+            tail: 80
+      cleanup:
+        - script:
+            content: ../../cleanup.sh "$NAMESPACE"
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
