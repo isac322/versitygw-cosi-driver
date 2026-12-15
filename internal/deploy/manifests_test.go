@@ -1,171 +1,261 @@
 package deploy
 
 import (
-	"encoding/json"
-	"os"
-	"path/filepath"
-	"runtime"
+	"bytes"
+	"errors"
+	"io"
+	"os/exec"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	cosi "sigs.k8s.io/container-object-storage-interface/proto"
+	"go.yaml.in/yaml/v3"
 )
 
-func TestManifests_useKnownCOSIAuthenticationTypeNames(t *testing.T) {
+const (
+	helmChart    = "../../deploy/helm/versitygw-cosi-driver"
+	driverName   = "versitygw.cosi.dev"
+	cosiVersion  = "objectstorage.k8s.io/v1alpha2"
+	sidecarImage = "gcr.io/k8s-staging-sig-storage/objectstorage-sidecar:" +
+		"v20261214-controllerv0.2.0-rc1-397-g07d69f3"
+)
+
+func TestDeploymentManifests(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name               string
-		path               string
-		extract            func(t *testing.T, content string) string
-		wantAuthentication cosi.AuthenticationType
+		name            string
+		tool            string
+		args            []string
+		deletionPolicy  string
+		multiBucket     string
+		disallowedModes map[string]any
+		sidecarArgs     []string
+		driverImage     string
 	}{
 		{
-			name: "helm values bucket access class uses Key",
-			path: "deploy/helm/versitygw-cosi-driver/values.yaml",
-			extract: func(t *testing.T, content string) string {
-				t.Helper()
-
-				return extractYAMLFieldInBlock(t, content, "bucketAccessClass", "authenticationType")
-			},
-			wantAuthentication: cosi.AuthenticationType_Key,
+			name:           "Helm defaults",
+			tool:           "helm",
+			args:           []string{"template", "driver", helmChart, "--set", "driver.name=" + driverName},
+			deletionPolicy: "Delete",
+			multiBucket:    "MultipleBuckets",
 		},
 		{
-			name: "kustomize bucket access class uses Key",
-			path: "deploy/kustomize/components/bucketaccessclass/bucketaccessclass.yaml",
-			extract: func(t *testing.T, content string) string {
-				t.Helper()
-
-				return extractTopLevelYAMLField(t, content, "authenticationType")
+			name: "Helm overrides",
+			tool: "helm",
+			args: []string{
+				"template", "driver", helmChart,
+				"--set", "driver.name=" + driverName,
+				"--set", "bucketClass.deletionPolicy=Retain",
+				"--set", "bucketAccessClass.multiBucketAccess=SingleBucket",
+				"--set-json", `bucketAccessClass.disallowedBucketAccessModes={"objectData":["WriteOnly"],"objectMetadata":["ReadWrite"],"bucketMetadata":["ReadOnly"]}`,
+				"--set", "sidecar.extraArgs={--zap-log-level=debug}",
 			},
-			wantAuthentication: cosi.AuthenticationType_Key,
+			deletionPolicy: "Retain",
+			multiBucket:    "SingleBucket",
+			disallowedModes: map[string]any{
+				"objectData":     []any{"WriteOnly"},
+				"objectMetadata": []any{"ReadWrite"},
+				"bucketMetadata": []any{"ReadOnly"},
+			},
+			sidecarArgs: []string{"--zap-log-level=debug"},
+		},
+		{
+			name:           "Kustomize defaults",
+			tool:           "kubectl",
+			args:           []string{"kustomize", "../../deploy/kustomize/default"},
+			deletionPolicy: "Delete",
+			multiBucket:    "MultipleBuckets",
+			driverImage:    "ghcr.io/isac322/versitygw-cosi-driver:0.8.0-rc.1",
 		},
 	}
 
-	for _, tt := range tests {
+	for i := range tests {
+		tt := &tests[i]
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			content := readRepoFile(t, tt.path)
-			authenticationType := tt.extract(t, content)
+			manifests := renderManifests(t, tt.tool, tt.args...)
+			assertClass(t, manifests["BucketClass"], map[string]any{
+				"driverName":     driverName,
+				"deletionPolicy": tt.deletionPolicy,
+			})
 
-			got := resolveAuthenticationType(t, authenticationType)
-			require.Equal(t, tt.wantAuthentication, got)
+			accessClass := map[string]any{
+				"driverName":         driverName,
+				"authenticationType": "Key",
+				"multiBucketAccess":  tt.multiBucket,
+			}
+			if tt.disallowedModes != nil {
+				accessClass["disallowedBucketAccessModes"] = tt.disallowedModes
+			}
+
+			assertClass(t, manifests["BucketAccessClass"], accessClass)
+			assertDeployment(t, manifests["Deployment"], tt.sidecarArgs, tt.driverImage)
+			assertSidecarRules(t, manifests["ClusterRole"])
 		})
 	}
 }
 
-func TestHelmSchema_allowsKnownCOSIAuthenticationTypeNames(t *testing.T) {
+func TestHelmRejectsInvalidAccessClasses(t *testing.T) {
 	t.Parallel()
 
-	content := readRepoFile(t, "deploy/helm/versitygw-cosi-driver/values.schema.json")
+	for _, tt := range []struct {
+		field string
+		value string
+	}{
+		{"authenticationType", `"ServiceAccount"`},
+		{"multiBucketAccess", `"Unlimited"`},
+		{"disallowedBucketAccessModes.objectData", `["Any"]`},
+		{"disallowedBucketAccessModes.objectMetadata", `[]`},
+		{"disallowedBucketAccessModes.bucketMetadata", `["ReadOnly","ReadOnly"]`},
+	} {
+		t.Run(tt.field, func(t *testing.T) {
+			t.Parallel()
 
-	authenticationTypes := extractHelmSchemaAuthenticationTypes(t, content)
-	require.Equal(t, []string{"Key"}, authenticationTypes)
-
-	for _, authenticationType := range authenticationTypes {
-		got := resolveAuthenticationType(t, authenticationType)
-		require.NotEqual(t, cosi.AuthenticationType_UnknownAuthenticationType, got)
+			field := "bucketAccessClass." + tt.field
+			cmd := manifestCommand(t, "helm", "template", "driver", helmChart,
+				"--set", "driver.name="+driverName, "--set-json", field+"="+tt.value)
+			output, err := cmd.CombinedOutput()
+			require.Error(t, err)
+			require.Contains(t, string(output), "schema")
+			require.Contains(t, strings.ReplaceAll(string(output), "/", "."), field)
+		})
 	}
 }
 
-func TestKustomizeBase_usesCurrentDriverImage(t *testing.T) {
-	t.Parallel()
-
-	content := readRepoFile(t, "deploy/kustomize/base/deployment.yaml")
-
-	require.Contains(t, content, "image: ghcr.io/isac322/versitygw-cosi-driver:0.5.1")
-	require.NotContains(t, content, "image: ghcr.io/isac322/versitygw-cosi-driver:0.2.0")
+type manifest struct {
+	Kind       string
+	APIVersion string `yaml:"apiVersion"`
+	Spec       yaml.Node
+	Rules      []map[string][]string
+	Other      map[string]any `yaml:",inline"`
 }
 
-func readRepoFile(t *testing.T, relativePath string) string {
+func manifestCommand(t *testing.T, tool string, args ...string) *exec.Cmd {
 	t.Helper()
 
-	_, filename, _, ok := runtime.Caller(0)
-	require.True(t, ok)
+	path, err := exec.LookPath(tool)
+	require.NoError(t, err, "install %s to run the deployment manifest tests", tool)
 
-	path := filepath.Join(filepath.Dir(filename), "..", "..", relativePath)
-	content, err := os.ReadFile(path)
-	require.NoError(t, err)
-
-	return string(content)
+	return exec.CommandContext(t.Context(), path, args...)
 }
 
-func resolveAuthenticationType(t *testing.T, authenticationType string) cosi.AuthenticationType {
+func renderManifests(t *testing.T, tool string, args ...string) map[string]*manifest {
 	t.Helper()
 
-	value, ok := cosi.AuthenticationType_value[authenticationType]
-	require.Truef(t, ok, "authenticationType %q must exactly match a COSI enum name", authenticationType)
+	cmd := manifestCommand(t, tool, args...)
 
-	return cosi.AuthenticationType(value)
+	var stderr bytes.Buffer
+
+	cmd.Stderr = &stderr
+	output, err := cmd.Output()
+	require.NoError(t, err, "%s %v: %s", tool, args, stderr.String())
+
+	dec := yaml.NewDecoder(bytes.NewReader(output))
+	manifests := make(map[string]*manifest)
+
+	for {
+		doc := new(manifest)
+		err := dec.Decode(doc)
+		if errors.Is(err, io.EOF) {
+			return manifests
+		}
+
+		require.NoError(t, err)
+
+		switch doc.Kind {
+		case "BucketClass", "BucketAccessClass", "Deployment", "ClusterRole":
+			require.NotContains(t, manifests, doc.Kind, "duplicate rendered resource kind")
+			manifests[doc.Kind] = doc
+		}
+	}
 }
 
-func extractYAMLFieldInBlock(t *testing.T, content, block, field string) string {
+func assertClass(t *testing.T, doc *manifest, want map[string]any) {
 	t.Helper()
 
-	inBlock := false
-	for line := range strings.SplitSeq(content, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == block+":" {
-			inBlock = true
+	require.NotNil(t, doc, "missing rendered COSI class")
+	require.Equal(t, cosiVersion, doc.APIVersion)
 
-			continue
-		}
-		if !inBlock {
-			continue
-		}
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		if !strings.HasPrefix(line, " ") {
-			break
-		}
-		if value, ok := strings.CutPrefix(trimmed, field+":"); ok {
-			return strings.TrimSpace(value)
+	var spec map[string]any
+
+	require.NoError(t, doc.Spec.Decode(&spec))
+	require.Equal(t, want, spec)
+
+	for _, field := range []string{"driverName", "deletionPolicy", "authenticationType", "multiBucketAccess", "disallowedBucketAccessModes", "parameters"} {
+		require.NotContains(t, doc.Other, field, "%s field %s belongs under spec", doc.Kind, field)
+	}
+}
+
+func assertDeployment(t *testing.T, doc *manifest, sidecarArgs []string, driverImage string) {
+	t.Helper()
+
+	type container struct {
+		Name         string
+		Image        string
+		Args         []string
+		VolumeMounts []map[string]any `yaml:"volumeMounts"`
+	}
+
+	var spec struct {
+		Replicas int
+		Strategy struct{ Type string }
+		Template struct {
+			Spec struct{ Containers []container }
 		}
 	}
 
-	require.Failf(t, "missing YAML field", "field %q not found in block %q", field, block)
+	require.NotNil(t, doc, "missing rendered Deployment")
+	require.NoError(t, doc.Spec.Decode(&spec))
+	require.Equal(t, 1, spec.Replicas)
+	require.Equal(t, "Recreate", spec.Strategy.Type)
 
-	return ""
-}
-
-func extractTopLevelYAMLField(t *testing.T, content, field string) string {
-	t.Helper()
-
-	for line := range strings.SplitSeq(content, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(line, " ") {
-			continue
-		}
-		if value, ok := strings.CutPrefix(trimmed, field+":"); ok {
-			return strings.TrimSpace(value)
-		}
+	containers := make(map[string]container, len(spec.Template.Spec.Containers))
+	for _, c := range spec.Template.Spec.Containers {
+		containers[c.Name] = c
 	}
 
-	require.Failf(t, "missing YAML field", "top-level field %q not found", field)
+	sidecar := containers["sidecar"]
+	require.Equal(t, sidecarImage, sidecar.Image)
+	require.Equal(t, sidecarArgs, sidecar.Args)
 
-	return ""
+	driver := containers["driver"]
+	if driverImage != "" {
+		require.Equal(t, driverImage, driver.Image)
+	}
+
+	require.Contains(t, driver.Args, "--endpoint=/var/lib/cosi/cosi.sock")
+
+	mount := map[string]any{"name": "socket-dir", "mountPath": "/var/lib/cosi"}
+	require.Contains(t, driver.VolumeMounts, mount)
+	require.Contains(t, sidecar.VolumeMounts, mount)
 }
 
-func extractHelmSchemaAuthenticationTypes(t *testing.T, content string) []string {
+func assertSidecarRules(t *testing.T, doc *manifest) {
 	t.Helper()
 
-	var schema helmSchemaProperty
-	require.NoError(t, json.Unmarshal([]byte(content), &schema))
-
-	bucketAccessClass, ok := schema.Properties["bucketAccessClass"]
-	require.True(t, ok)
-
-	authenticationType, ok := bucketAccessClass.Properties["authenticationType"]
-	require.True(t, ok)
-	require.NotEmpty(t, authenticationType.Enum)
-
-	return authenticationType.Enum
-}
-
-type helmSchemaProperty struct {
-	Properties map[string]helmSchemaProperty `json:"properties"`
-	Enum       []string                      `json:"enum"`
+	require.NotNil(t, doc, "missing rendered ClusterRole")
+	require.ElementsMatch(t, []map[string][]string{
+		{
+			"apiGroups": {"objectstorage.k8s.io"},
+			"resources": {"buckets", "bucketaccesses"},
+			"verbs":     {"get", "list", "watch", "update", "patch"},
+		},
+		{
+			"apiGroups": {"objectstorage.k8s.io"},
+			"resources": {"buckets/status", "bucketaccesses/status"},
+			"verbs":     {"get", "update", "patch"},
+		},
+		{
+			"apiGroups": {"objectstorage.k8s.io"},
+			"resources": {"buckets/finalizers", "bucketaccesses/finalizers"},
+			"verbs":     {"update"},
+		},
+		{
+			"apiGroups": {""},
+			"resources": {"secrets"},
+			"verbs":     {"get", "list", "watch", "create", "update", "delete"},
+		},
+	}, doc.Rules)
 }

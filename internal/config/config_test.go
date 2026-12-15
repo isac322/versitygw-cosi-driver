@@ -1,6 +1,7 @@
 package config
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -101,6 +102,40 @@ func TestConfigValidation(t *testing.T) {
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "driver-name")
 	})
+}
+
+func TestDriverNameMatchesSidecarValidation(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		driverName string
+		wantError  string
+	}{
+		{name: "dotted labels", driverName: "driver-2.example"},
+		{name: "63 bytes", driverName: strings.Repeat("a", 61) + ".b"},
+		{name: "64 bytes", driverName: strings.Repeat("a", 62) + ".b", wantError: "63 bytes"},
+		{name: "starts with digit", driverName: "driver.2example", wantError: "DNS-1035"},
+		{name: "uppercase", driverName: "Driver.example", wantError: "DNS-1035"},
+		{name: "underscore", driverName: "driver_name.example", wantError: "DNS-1035"},
+		{name: "trailing hyphen", driverName: "driver-.example", wantError: "DNS-1035"},
+		{name: "empty label", driverName: "driver..example", wantError: "DNS-1035"},
+		{name: "trailing dot", driverName: "driver.example.", wantError: "DNS-1035"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := validConfig()
+			cfg.DriverName = tt.driverName
+			err := cfg.Validate()
+			if tt.wantError == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tt.wantError)
+		})
+	}
 }
 
 // TestApplyDefaultsPreservesExplicitRegion verifies that an explicitly set region
