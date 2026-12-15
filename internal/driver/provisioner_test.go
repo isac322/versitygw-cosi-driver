@@ -90,6 +90,17 @@ func TestPolicyStatementForModes(t *testing.T) {
 	}
 }
 
+// AccountLockUsersForTest returns the number of holders and waiters for an account lock.
+func AccountLockUsersForTest(s *ProvisionerServer, accountID string) int {
+	s.accountLocksMu.Lock()
+	defer s.accountLocksMu.Unlock()
+
+	if lock := s.accountLocks[accountID]; lock != nil {
+		return lock.users
+	}
+	return 0
+}
+
 func TestRollbackAccessAccountAfterCancellation(t *testing.T) {
 	t.Parallel()
 

@@ -189,15 +189,19 @@ func TestSetAccessStatementPreservesPolicy(t *testing.T) {
 		foreign   = `{ "Sid" : "operator", "Effect" : "Allow", "Principal" : {"AWS":"ba-alice"}, "Action" : "s3:ListBucket", "Resource" : "arn:aws:s3:::test-bucket", "Condition" : { "StringLike" : { "s3:prefix" : "team/<raw>/*" } } }`
 		old       = `{"Sid":"cosibaalice","Effect":"Allow","Principal":{"AWS":["ba-alice"]},"Action":["s3:GetObject"],"Resource":["arn:aws:s3:::test-bucket/*"]}`
 		other     = `{"sid":"cosibaalice", "Effect":"Deny","Principal":"*","Action":"s3:DeleteObject","Resource":"arn:aws:s3:::test-bucket/*"}`
+		numeric   = `{ "Sid" : 123, "Effect" : "Allow", "Principal" : {"AWS":"ba-alice"}, "Action" : "s3:ListBucket", "Resource" : "arn:aws:s3:::test-bucket" }`
+		nullSID   = `{ "Sid" : null, "Effect" : "Allow", "Principal" : {"AWS":"ba-alice"}, "Action" : "s3:GetObject", "Resource" : "arn:aws:s3:::test-bucket/*" }`
 	)
-	initial := before + "[" + foreign + "," + old + "," + other + "," + old + "]" + after
+	initial := before + "[" + foreign + "," + old + "," + other + "," + numeric + "," + nullSID + "," + old + "]" + after
 	var stored atomic.Pointer[string]
+	var putCount atomic.Int32
 	stored.Store(&initial)
 	c := newTestS3Client(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
 			_, _ = io.WriteString(w, *stored.Load())
 		case http.MethodPut:
+			putCount.Add(1)
 			body, err := io.ReadAll(r.Body)
 			if err != nil {
 				w.WriteHeader(http.StatusBadRequest)
@@ -212,6 +216,7 @@ func TestSetAccessStatementPreservesPolicy(t *testing.T) {
 	})
 
 	require.NoError(t, c.SetAccessStatement(t.Context(), bucket, principal, []string{"s3:PutObject"}, []string{"arn:aws:s3:::test-bucket/*"}))
+	require.EqualValues(t, 1, putCount.Load())
 	updated := *stored.Load()
 	require.Contains(t, updated, before+"[")
 	require.Contains(t, updated, "]"+after)
@@ -220,10 +225,12 @@ func TestSetAccessStatementPreservesPolicy(t *testing.T) {
 		Statement []json.RawMessage
 	}
 	require.NoError(t, json.Unmarshal([]byte(updated), &policy))
-	require.Len(t, policy.Statement, 3)
+	require.Len(t, policy.Statement, 5)
 	require.Equal(t, foreign, string(policy.Statement[0])) //nolint:testifylint // byte-for-byte preservation is the property under test
 	require.JSONEq(t, `{"Sid":"cosibaalice","Effect":"Allow","Principal":{"AWS":["ba-alice"]},"Action":["s3:PutObject"],"Resource":["arn:aws:s3:::test-bucket/*"]}`, string(policy.Statement[1]))
-	require.Equal(t, other, string(policy.Statement[2])) //nolint:testifylint // byte-for-byte preservation is the property under test
+	require.Equal(t, other, string(policy.Statement[2]))   //nolint:testifylint // byte-for-byte preservation is the property under test
+	require.Equal(t, numeric, string(policy.Statement[3])) //nolint:testifylint // byte-for-byte preservation is the property under test
+	require.Equal(t, nullSID, string(policy.Statement[4])) //nolint:testifylint // byte-for-byte preservation is the property under test
 }
 
 func TestSetAccessStatementVerifiesPersistence(t *testing.T) {
@@ -236,21 +243,24 @@ func TestSetAccessStatementVerifiesPersistence(t *testing.T) {
 		exact     = `{"Statement":[` + statement + `]}`
 	)
 	tests := []struct {
-		name     string
-		readBack string
-		code     string
-		status   int
-		replay   bool
-		want     error
+		name         string
+		readBack     string
+		code         string
+		status       int
+		replay       bool
+		notPersisted bool
+		unverified   bool
 	}{
 		{name: "changed_grant", readBack: exact},
+		{name: "reformatted_statement", readBack: `{"Statement":[{ "Action" : ["s3:ListBucket"], "Sid" : "cosibaalice", "Resource" : ["arn:aws:s3:::test-bucket"], "Principal" : {"AWS":["ba-alice"]}, "Effect" : "Allow" }]}`},
 		{name: "exact_replay", replay: true},
-		{name: "no_policy", status: http.StatusNotFound, code: "NoSuchBucketPolicy", want: ErrPolicyNotPersisted},
-		{name: "missing_statement", readBack: `{"Statement":[]}`, want: ErrPolicyNotPersisted},
-		{name: "changed_statement", readBack: strings.Replace(exact, "s3:ListBucket", "s3:GetBucketLocation", 1), want: ErrPolicyNotPersisted},
-		{name: "duplicate_statement", readBack: `{"Statement":[` + statement + `,` + statement + `]}`, want: ErrPolicyNotPersisted},
-		{name: "malformed_statement", readBack: `{"Statement":[null]}`, want: ErrPolicyNotPersisted},
-		{name: "read_back_error", status: http.StatusForbidden, code: "AccessDenied", want: ErrPolicyVerification},
+		{name: "no_policy", status: http.StatusNotFound, code: "NoSuchBucketPolicy", notPersisted: true},
+		{name: "missing_statement", readBack: `{"Statement":[]}`, notPersisted: true},
+		{name: "changed_statement", readBack: strings.Replace(exact, "s3:ListBucket", "s3:GetBucketLocation", 1), notPersisted: true, unverified: true},
+		{name: "added_condition", readBack: strings.Replace(exact, `"Effect":"Allow"`, `"Effect":"Allow","Condition":{"StringEquals":{"s3:prefix":"example"}}`, 1), notPersisted: true, unverified: true},
+		{name: "duplicate_statement", readBack: `{"Statement":[` + statement + `,` + statement + `]}`, notPersisted: true, unverified: true},
+		{name: "malformed_statement", readBack: `{"Statement":[` + statement + `,"bad"]}`, unverified: true},
+		{name: "read_back_error", status: http.StatusForbidden, code: "AccessDenied", unverified: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -289,13 +299,20 @@ func TestSetAccessStatementVerifiesPersistence(t *testing.T) {
 			})
 
 			err := c.SetAccessStatement(t.Context(), bucket, principal, []string{"s3:ListBucket"}, []string{"arn:aws:s3:::test-bucket"})
-			if tt.want == nil {
+			switch {
+			case tt.notPersisted:
+				require.ErrorIs(t, err, ErrPolicyNotPersisted)
+			case tt.unverified:
+				require.NotErrorIs(t, err, ErrPolicyNotPersisted)
+			default:
 				require.NoError(t, err)
+			}
+			if tt.unverified {
+				require.ErrorIs(t, err, ErrPolicyVerification)
 			} else {
-				require.ErrorIs(t, err, tt.want)
+				require.NotErrorIs(t, err, ErrPolicyVerification)
 			}
 			if tt.status == http.StatusForbidden {
-				require.NotErrorIs(t, err, ErrPolicyNotPersisted)
 				var apiErr smithy.APIError
 				require.ErrorAs(t, err, &apiErr)
 				require.Equal(t, tt.code, apiErr.ErrorCode())
@@ -322,8 +339,8 @@ func TestAccessStatementRejectsInvalidPolicyOnGrantOnly(t *testing.T) {
 		body string
 	}{
 		{name: "invalid_json", body: `{"Statement":[`},
-		{name: "malformed_statement", body: `{"Statement":[null]}`},
-		{name: "malformed_sid", body: `{"Statement":[{"Sid":42}]}`},
+		{name: "malformed_statement", body: `{"Statement":["bad"]}`},
+		{name: "missing_statement_array", body: `{"Version":"2012-10-17"}`},
 		{name: "trailing_data", body: `{"Statement":[]} true`},
 	}
 	for _, tt := range tests {

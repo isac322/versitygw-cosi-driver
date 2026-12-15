@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 
@@ -143,10 +144,17 @@ func (c *Client) updateAccessStatement(ctx context.Context, bucket, sid string, 
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrPolicyVerification, err)
 	}
-	if stillChanged, err := persisted.replaceStatement(sid, replacement); err != nil || stillChanged {
+	matched, count, err := persisted.matchingStatements(sid)
+	switch {
+	case err != nil:
+		return fmt.Errorf("verify policy for bucket %q: %w: %w", bucket, ErrPolicyVerification, err)
+	case count == 0:
 		return fmt.Errorf("verify policy for bucket %q: %w", bucket, ErrPolicyNotPersisted)
+	case count == 1 && equalPolicyStatements(matched, replacement):
+		return nil
+	default:
+		return fmt.Errorf("verify policy for bucket %q: %w: %w", bucket, ErrPolicyNotPersisted, ErrPolicyVerification)
 	}
-	return nil
 }
 
 func (c *Client) getBucketPolicy(ctx context.Context, bucket string) (policyDocument, error) {
@@ -229,16 +237,9 @@ func (p *policyDocument) replaceStatement(sid string, replacement json.RawMessag
 	updated := p.statements[:0]
 	found, changed := false, false
 	for _, statement := range p.statements {
-		var rawSID json.RawMessage
-		decoder := json.NewDecoder(bytes.NewReader(statement))
-		if _, err := decodeJSONField(decoder, "Sid", false, &rawSID); err != nil {
-			return false, fmt.Errorf("decode policy statement: %w: %w", ErrInvalidPolicy, err)
-		}
-		var currentSID string
-		if len(rawSID) > 0 {
-			if err := json.Unmarshal(rawSID, &currentSID); err != nil {
-				return false, fmt.Errorf("decode policy statement Sid: %w: %w", ErrInvalidPolicy, err)
-			}
+		currentSID, err := decodeStatementSID(statement)
+		if err != nil {
+			return false, err
 		}
 		if currentSID != sid {
 			updated = append(updated, statement)
@@ -258,6 +259,47 @@ func (p *policyDocument) replaceStatement(sid string, replacement json.RawMessag
 	}
 	p.statements = updated
 	return changed, nil
+}
+
+func (p *policyDocument) matchingStatements(sid string) (matched json.RawMessage, count int, err error) {
+	for _, statement := range p.statements {
+		currentSID, err := decodeStatementSID(statement)
+		if err != nil {
+			return nil, 0, err
+		}
+		if currentSID == sid {
+			matched = statement
+			count++
+		}
+	}
+	return matched, count, nil
+}
+
+func decodeStatementSID(statement json.RawMessage) (string, error) {
+	var rawSID json.RawMessage
+	decoder := json.NewDecoder(bytes.NewReader(statement))
+	if _, err := decodeJSONField(decoder, "Sid", false, &rawSID); err != nil {
+		return "", fmt.Errorf("decode policy statement: %w: %w", ErrInvalidPolicy, err)
+	}
+	// VersityGW ignores Sid. Only strings can identify a driver-owned statement.
+	if len(rawSID) == 0 || rawSID[0] != '"' {
+		return "", nil
+	}
+	var sid string
+	if err := json.Unmarshal(rawSID, &sid); err != nil {
+		return "", fmt.Errorf("decode policy statement Sid: %w: %w", ErrInvalidPolicy, err)
+	}
+	return sid, nil
+}
+
+func equalPolicyStatements(got, want json.RawMessage) bool {
+	if bytes.Equal(got, want) {
+		return true
+	}
+	var decodedGot, decodedWant any
+	return json.Unmarshal(got, &decodedGot) == nil &&
+		json.Unmarshal(want, &decodedWant) == nil &&
+		reflect.DeepEqual(decodedGot, decodedWant)
 }
 
 func (p *policyDocument) encode() string {

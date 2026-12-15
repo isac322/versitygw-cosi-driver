@@ -316,13 +316,18 @@ func TestGrantAndRevokeInvalidPolicy(t *testing.T) {
 func TestGrantRetainsAccountWhenPolicyMayHavePersisted(t *testing.T) {
 	t.Parallel()
 
+	const altered = `{"Sid":"cosibatestaccount","Effect":"Deny","Principal":{"AWS":["ba-test-account"]},"Action":["s3:GetObject"],"Resource":["arn:aws:s3:::failing-bucket/*"]}`
 	tests := []struct {
 		name           string
+		readBackPolicy string
 		persistEarlier bool
 		wantCode       codes.Code
 	}{
 		{name: "earlier_bucket_persisted", persistEarlier: true, wantCode: codes.FailedPrecondition},
-		{name: "inconclusive_read_back", wantCode: codes.Internal},
+		{name: "invalid_read_back_policy", readBackPolicy: `{"Statement":`, wantCode: codes.Internal},
+		{name: "invalid_read_back_statement", readBackPolicy: `{"Statement":["bad"]}`, wantCode: codes.Internal},
+		{name: "altered_read_back_statement", readBackPolicy: `{"Statement":[` + altered + `]}`, wantCode: codes.FailedPrecondition},
+		{name: "duplicate_read_back_statement", readBackPolicy: `{"Statement":[` + altered + `,` + altered + `]}`, wantCode: codes.FailedPrecondition},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -338,8 +343,8 @@ func TestGrantRetainsAccountWhenPolicyMayHavePersisted(t *testing.T) {
 				case r.Method == http.MethodPut:
 					wroteFailing.Store(true)
 					w.WriteHeader(http.StatusNoContent)
-				case wroteFailing.Load() && !tt.persistEarlier:
-					_, _ = io.WriteString(w, `{"Statement":`)
+				case wroteFailing.Load() && tt.readBackPolicy != "":
+					_, _ = io.WriteString(w, tt.readBackPolicy)
 				default:
 					writeMissingPolicy(w)
 				}
@@ -369,21 +374,24 @@ func TestGrantRollbackSerializesSameAccountOperations(t *testing.T) {
 		t.Run(operation, func(t *testing.T) {
 			t.Parallel()
 
-			const bucket = "test-bucket"
+			const firstBucket, followUpBucket = "first-bucket", "follow-up-bucket"
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			rollbackStarted := make(chan struct{})
 			unblock := make(chan struct{})
 			releaseRollback := sync.OnceFunc(func() { close(unblock) })
 			defer releaseRollback()
-			var deletes, puts atomic.Int64
+			var deletes atomic.Int64
 			var policy atomic.Pointer[string]
 			backend := newAccessBackend(t, func(w http.ResponseWriter, r *http.Request) {
-				if r.Method == http.MethodPut && puts.Add(1) == 1 {
+				switch {
+				case r.URL.Path == "/"+followUpBucket:
+					serveStoredPolicy(w, r, &policy)
+				case r.Method == http.MethodPut:
 					w.WriteHeader(http.StatusNoContent)
-					return
+				default:
+					writeMissingPolicy(w)
 				}
-				serveStoredPolicy(w, r, &policy)
 			}, func(ctx context.Context) {
 				if deletes.Add(1) == 1 {
 					close(rollbackStarted)
@@ -394,7 +402,7 @@ func TestGrantRollbackSerializesSameAccountOperations(t *testing.T) {
 				}
 			})
 			server := componentServer(backend.endpoint)
-			req := componentGrantRequest(bucket)
+			req := componentGrantRequest(firstBucket)
 			failed := make(chan error, 1)
 			go func() {
 				_, err := server.DriverGrantBucketAccess(ctx, req)
@@ -413,26 +421,21 @@ func TestGrantRollbackSerializesSameAccountOperations(t *testing.T) {
 				err    error
 			}
 			followUp := make(chan result, 1)
-			started := make(chan struct{})
 			go func() {
-				close(started)
 				if operation == "revoke" {
 					_, err := server.DriverRevokeBucketAccess(ctx, &cosi.DriverRevokeBucketAccessRequest{
 						AccountId: req.GetAccountId(),
-						Buckets:   []*cosi.DriverRevokeBucketAccessRequest_AccessedBucket{{BucketId: bucket}},
+						Buckets:   []*cosi.DriverRevokeBucketAccessRequest_AccessedBucket{{BucketId: followUpBucket}},
 					})
 					followUp <- result{err: err}
 					return
 				}
-				resp, err := server.DriverGrantBucketAccess(ctx, req)
+				resp, err := server.DriverGrantBucketAccess(ctx, componentGrantRequest(followUpBucket))
 				followUp <- result{secret: resp.GetCredentials().GetS3().GetAccessSecretKey(), err: err}
 			}()
-			awaitAccessTestResult(ctx, t, started)
-			select {
-			case got := <-followUp:
-				t.Fatalf("%s finished before same-account rollback: %v", operation, got.err)
-			case <-time.After(100 * time.Millisecond):
-			}
+			require.Eventually(t, func() bool {
+				return driver.AccountLockUsersForTest(server, req.GetAccountId()) == 2
+			}, 2*time.Second, time.Millisecond, "follow-up on another bucket must wait for the account lock")
 			releaseRollback()
 
 			require.Equal(t, codes.FailedPrecondition, status.Code(awaitAccessTestResult(ctx, t, failed)))
