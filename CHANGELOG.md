@@ -16,6 +16,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   suites run the same version.
 - Refreshed module dependency selections and sums for the VersityGW v1.12.0
   dependency graph.
+- The IAM authentication rejection message now says the driver does not
+  implement COSI IAM authentication, instead of claiming VersityGW has no STS.
+
+### Fixed
+
+- Bucket access grants now use the BucketAccess name from COSI as the gateway
+  account ID. A retried grant returns the same account and its stored secret
+  instead of creating another account that revoke never removes. A grant never
+  returns a secret the gateway did not store.
+- A grant whose name matches an existing non-`user` account now fails without
+  changing that account or the bucket policy.
+- Revoking access after the bucket was deleted now deletes the account and
+  succeeds, instead of failing forever and leaving the account behind.
+- Grant and revoke now edit only the driver's own bucket policy statement.
+  Other statements keep their `Sid`, `Id`, `Condition`, and action/resource
+  forms. Concurrent grants on one bucket no longer overwrite each other, and
+  revoking the last grant deletes the policy instead of failing.
+- Creating a bucket that already exists under another owner now returns
+  `AlreadyExists` instead of adopting it. Deleting a bucket sends the driver's
+  account as the expected owner, so a bucket owned by someone else is kept.
+- A grant now fails with `FailedPrecondition` when the gateway does not persist
+  bucket policies (for example `--nometa`, or an S3 proxy without a meta
+  bucket), instead of reporting success for access that does not work.
 
 ## [0.7.0] - 2026-11-07
 ### Changed

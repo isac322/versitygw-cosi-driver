@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -54,7 +55,14 @@ type apiErrorResponse struct {
 	Message string   `xml:"Message"`
 }
 
-// BucketPolicy is a JSON-serializable bucket policy structure.
+const driverPolicySID = "VersityGWCOSIDriver"
+
+var errInvalidBucketPolicy = errors.New("invalid bucket policy JSON")
+
+// ErrBucketPolicyNotPersisted means the gateway did not return the grant after a successful write.
+var ErrBucketPolicyNotPersisted = errors.New("gateway did not persist the bucket policy; check for --nometa or an S3 proxy without a meta bucket")
+
+// BucketPolicy describes a policy that uses the driver's statement shape.
 type BucketPolicy struct {
 	Version   string             `json:"Version"`
 	Statement []BucketPolicyStmt `json:"Statement"`
@@ -135,123 +143,128 @@ func (c *Client) CreateBucket(ctx context.Context, name string) error {
 	}
 
 	_, err := c.s3Client.CreateBucket(ctx, input)
-	if err != nil {
-		// Idempotent: bucket already owned by us is OK
-		var owned *s3types.BucketAlreadyOwnedByYou
-		var exists *s3types.BucketAlreadyExists
-		if errors.As(err, &owned) || errors.As(err, &exists) {
-			return nil
-		}
-		if apiErr, ok := errors.AsType[smithy.APIError](err); ok {
-			code := apiErr.ErrorCode()
-			if code == "BucketAlreadyOwnedByYou" || code == "BucketAlreadyExists" {
-				return nil
-			}
-		}
+	if err != nil && s3ErrorCode(err) != "BucketAlreadyOwnedByYou" {
 		return fmt.Errorf("create bucket %q: %w", name, err)
 	}
 	return nil
 }
 
-// DeleteBucket deletes an S3 bucket.
+// DeleteBucket deletes an S3 bucket owned by the configured account.
 func (c *Client) DeleteBucket(ctx context.Context, name string) error {
 	_, err := c.s3Client.DeleteBucket(ctx, &s3.DeleteBucketInput{
-		Bucket: aws.String(name),
+		Bucket:              aws.String(name),
+		ExpectedBucketOwner: aws.String(c.creds.AccessKeyID),
 	})
 	if err != nil {
-		// Check both typed error and generic API error code
-		if _, ok := errors.AsType[*s3types.NoSuchBucket](err); ok {
+		switch s3ErrorCode(err) {
+		case "NoSuchBucket", "NotFound":
 			return nil
+		default:
+			return fmt.Errorf("delete bucket %q: %w", name, err)
 		}
-		var apiErr smithy.APIError
-		if errors.As(err, &apiErr) && apiErr.ErrorCode() == "NoSuchBucket" {
-			return nil
-		}
-		return fmt.Errorf("delete bucket %q: %w", name, err)
 	}
 	return nil
 }
 
-// GetBucketPolicy retrieves and parses the bucket policy.
+func s3ErrorCode(err error) string {
+	if apiErr, ok := errors.AsType[smithy.APIError](err); ok {
+		return apiErr.ErrorCode()
+	}
+	return ""
+}
+
+// GetBucketPolicy reads a policy that uses the driver's statement shape.
 // Returns nil, nil if no policy exists.
 func (c *Client) GetBucketPolicy(ctx context.Context, bucket string) (*BucketPolicy, error) {
-	resp, err := c.s3Client.GetBucketPolicy(ctx, &s3.GetBucketPolicyInput{
-		Bucket: aws.String(bucket),
-	})
-	if err != nil {
-		var apiErr smithy.APIError
-		if errors.As(err, &apiErr) && apiErr.ErrorCode() == "NoSuchBucketPolicy" {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("get bucket policy for %q: %w", bucket, err)
+	raw, err := c.getBucketPolicyJSON(ctx, bucket)
+	if err != nil || raw == nil {
+		return nil, err
 	}
-
 	var policy BucketPolicy
-	if err := json.Unmarshal([]byte(aws.ToString(resp.Policy)), &policy); err != nil {
+	if err := json.Unmarshal([]byte(*raw), &policy); err != nil {
 		return nil, fmt.Errorf("unmarshal bucket policy for %q: %w", bucket, err)
 	}
 	return &policy, nil
 }
 
-// PutBucketPolicy grants the specified principal full S3 access to the bucket.
-// If a policy already exists, the principal is merged into the existing statement.
-func (c *Client) PutBucketPolicy(ctx context.Context, bucket, principal string) error {
-	resource := []string{
-		"arn:aws:s3:::" + bucket,
-		fmt.Sprintf("arn:aws:s3:::%s/*", bucket),
+func (c *Client) getBucketPolicyJSON(ctx context.Context, bucket string) (*string, error) {
+	resp, err := c.s3Client.GetBucketPolicy(ctx, &s3.GetBucketPolicyInput{
+		Bucket: aws.String(bucket),
+	})
+	if err != nil {
+		if s3ErrorCode(err) == "NoSuchBucketPolicy" {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("get bucket policy for %q: %w", bucket, err)
 	}
+	if resp.Policy == nil {
+		return nil, fmt.Errorf("%w for %q: empty response", errInvalidBucketPolicy, bucket)
+	}
+	return resp.Policy, nil
+}
 
-	existing, err := c.GetBucketPolicy(ctx, bucket)
+// PutBucketPolicy grants full S3 access to the principal and checks that the gateway stored the grant.
+func (c *Client) PutBucketPolicy(ctx context.Context, bucket, principal string) error {
+	policy, err := c.readBucketPolicy(ctx, bucket)
 	if err != nil {
 		return err
 	}
+	if policy == nil {
+		policy = &rawBucketPolicy{
+			fields: policyObject{"Version": json.RawMessage(`"2012-10-17"`)},
+		}
+	}
 
-	if existing != nil {
-		merged := false
-		for i, stmt := range existing.Statement {
-			if stmt.Effect == "Allow" && stmt.Action == "s3:*" && slices.Equal(stmt.Resource, resource) {
-				if !slices.Contains(existing.Statement[i].Principal["AWS"], principal) {
-					existing.Statement[i].Principal["AWS"] = append(existing.Statement[i].Principal["AWS"], principal)
-				}
-				merged = true
-				break
-			}
+	resources := bucketResources(bucket)
+	index, stmt, present, err := policy.findGrant(resources, principal)
+	if err != nil || present {
+		return err
+	}
+	if index < 0 {
+		raw, err := json.Marshal(struct {
+			Sid string `json:"Sid"`
+			BucketPolicyStmt
+		}{
+			Sid:       driverPolicySID,
+			Effect:    "Allow",
+			Action:    "s3:*",
+			Resource:  resources,
+			Principal: policyPrincipal{"AWS": {principal}},
+		})
+		if err != nil {
+			return fmt.Errorf("marshal new bucket policy statement: %w", err)
 		}
-		if !merged {
-			existing.Statement = append(existing.Statement, BucketPolicyStmt{
-				Effect:    "Allow",
-				Principal: policyPrincipal{"AWS": {principal}},
-				Action:    "s3:*",
-				Resource:  resource,
-			})
-		}
+		policy.statements = append(policy.statements, raw)
 	} else {
-		existing = &BucketPolicy{
-			Version: "2012-10-17",
-			Statement: []BucketPolicyStmt{
-				{
-					Effect:    "Allow",
-					Principal: policyPrincipal{"AWS": {principal}},
-					Action:    "s3:*",
-					Resource:  resource,
-				},
-			},
+		stmt.aws = append(stmt.aws, principal)
+		raw, err := stmt.marshal()
+		if err != nil {
+			return err
+		}
+		policy.statements[index] = raw
+	}
+
+	if err := c.writeBucketPolicy(ctx, bucket, policy); err != nil {
+		return err
+	}
+	return c.checkPolicyGrant(ctx, bucket, resources, principal)
+}
+
+func (c *Client) checkPolicyGrant(ctx context.Context, bucket string, resources []string, principal string) error {
+	policy, err := c.readBucketPolicy(ctx, bucket)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrBucketPolicyNotPersisted, err)
+	}
+	if policy != nil {
+		_, _, present, err := policy.findGrant(resources, principal)
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrBucketPolicyNotPersisted, err)
+		}
+		if present {
+			return nil
 		}
 	}
-
-	policyJSON, err := json.Marshal(existing)
-	if err != nil {
-		return fmt.Errorf("marshal bucket policy: %w", err)
-	}
-
-	_, err = c.s3Client.PutBucketPolicy(ctx, &s3.PutBucketPolicyInput{
-		Bucket: aws.String(bucket),
-		Policy: aws.String(string(policyJSON)),
-	})
-	if err != nil {
-		return fmt.Errorf("put bucket policy for %q: %w", bucket, err)
-	}
-	return nil
+	return ErrBucketPolicyNotPersisted
 }
 
 // DeleteBucketPolicy removes the bucket policy.
@@ -265,48 +278,228 @@ func (c *Client) DeleteBucketPolicy(ctx context.Context, bucket string) error {
 	return nil
 }
 
-// RemoveBucketPolicyPrincipal removes a single principal from the bucket policy.
-// If no principals remain, the entire policy is deleted.
-// Returns nil if no policy exists (idempotent).
+// RemoveBucketPolicyPrincipal removes an account from the driver's statements.
+// A missing bucket or policy needs no update. An invalid policy is left untouched
+// so the caller can still revoke the user's credentials.
 func (c *Client) RemoveBucketPolicyPrincipal(ctx context.Context, bucket, principal string) error {
-	existing, err := c.GetBucketPolicy(ctx, bucket)
-	if err != nil {
-		return err
-	}
-	if existing == nil {
+	err := c.removeBucketPolicyPrincipal(ctx, bucket, principal)
+	switch s3ErrorCode(err) {
+	case "NoSuchBucket", "NoSuchBucketPolicy":
 		return nil
 	}
+	if errors.Is(err, errInvalidBucketPolicy) {
+		return nil
+	}
+	return err
+}
 
-	var remaining []BucketPolicyStmt
-	for _, stmt := range existing.Statement {
-		principals := stmt.Principal["AWS"]
-		filtered := slices.DeleteFunc(slices.Clone(principals), func(p string) bool {
-			return p == principal
-		})
-		if len(filtered) > 0 {
-			stmt.Principal["AWS"] = filtered
-			remaining = append(remaining, stmt)
-		}
+func (c *Client) removeBucketPolicyPrincipal(ctx context.Context, bucket, principal string) error {
+	policy, err := c.readBucketPolicy(ctx, bucket)
+	if err != nil || policy == nil {
+		return err
 	}
 
-	if len(remaining) == 0 {
+	changed, err := policy.removePrincipal(bucketResources(bucket), principal)
+	if err != nil || !changed {
+		return err
+	}
+	if len(policy.statements) == 0 {
 		return c.DeleteBucketPolicy(ctx, bucket)
 	}
+	return c.writeBucketPolicy(ctx, bucket, policy)
+}
 
-	existing.Statement = remaining
-	policyJSON, err := json.Marshal(existing)
+type policyObject map[string]json.RawMessage
+
+type rawBucketPolicy struct {
+	fields     policyObject
+	statements []json.RawMessage
+}
+
+type driverPolicyStatement struct {
+	fields     policyObject
+	principals policyObject
+	aws        []string
+}
+
+func (c *Client) readBucketPolicy(ctx context.Context, bucket string) (*rawBucketPolicy, error) {
+	raw, err := c.getBucketPolicyJSON(ctx, bucket)
+	if err != nil || raw == nil {
+		return nil, err
+	}
+
+	var policy rawBucketPolicy
+	if err := json.Unmarshal([]byte(*raw), &policy.fields); err != nil {
+		return nil, fmt.Errorf("%w for %q: %w", errInvalidBucketPolicy, bucket, err)
+	}
+
+	statements := policy.fields["Statement"]
+	switch {
+	case len(statements) != 0 && statements[0] == '{':
+		policy.statements = []json.RawMessage{statements}
+	case len(statements) != 0 && statements[0] == '[':
+		if err := json.Unmarshal(statements, &policy.statements); err != nil {
+			return nil, fmt.Errorf("%w for %q: %w", errInvalidBucketPolicy, bucket, err)
+		}
+	default:
+		return nil, fmt.Errorf("%w for %q: Statement must be an object or array", errInvalidBucketPolicy, bucket)
+	}
+	return &policy, nil
+}
+
+func (c *Client) writeBucketPolicy(ctx context.Context, bucket string, policy *rawBucketPolicy) error {
+	current := policy.fields["Statement"]
+	if len(policy.statements) == 1 && len(current) != 0 && current[0] == '{' {
+		policy.fields["Statement"] = policy.statements[0]
+	} else {
+		statements, err := json.Marshal(policy.statements)
+		if err != nil {
+			return fmt.Errorf("marshal bucket policy statements for %q: %w", bucket, err)
+		}
+		policy.fields["Statement"] = statements
+	}
+	data, err := json.Marshal(policy.fields)
 	if err != nil {
-		return fmt.Errorf("marshal bucket policy: %w", err)
+		return fmt.Errorf("marshal bucket policy for %q: %w", bucket, err)
 	}
 
 	_, err = c.s3Client.PutBucketPolicy(ctx, &s3.PutBucketPolicyInput{
 		Bucket: aws.String(bucket),
-		Policy: aws.String(string(policyJSON)),
+		Policy: aws.String(string(data)),
 	})
 	if err != nil {
-		return fmt.Errorf("update bucket policy for %q: %w", bucket, err)
+		return fmt.Errorf("put bucket policy for %q: %w", bucket, err)
 	}
 	return nil
+}
+
+func (p *rawBucketPolicy) findGrant(resources []string, principal string) (index int, target driverPolicyStatement, present bool, err error) {
+	index = -1
+	for i, raw := range p.statements {
+		stmt, err := readDriverPolicyStatement(raw, resources)
+		if err != nil {
+			return -1, driverPolicyStatement{}, false, err
+		}
+		if stmt.fields == nil {
+			continue
+		}
+		if slices.Contains(stmt.aws, principal) {
+			return i, stmt, true, nil
+		}
+		if index < 0 {
+			index, target = i, stmt
+		}
+	}
+	return index, target, false, nil
+}
+
+func (p *rawBucketPolicy) removePrincipal(resources []string, principal string) (bool, error) {
+	remaining := p.statements[:0]
+	changed := false
+	for _, raw := range p.statements {
+		stmt, err := readDriverPolicyStatement(raw, resources)
+		if err != nil {
+			return false, err
+		}
+		if stmt.fields != nil {
+			filtered := slices.DeleteFunc(stmt.aws, func(id string) bool { return id == principal })
+			if len(filtered) == 0 {
+				changed = true
+				continue
+			}
+			if len(filtered) != len(stmt.aws) {
+				changed = true
+				stmt.aws = filtered
+				raw, err = stmt.marshal()
+				if err != nil {
+					return false, err
+				}
+			}
+		}
+		remaining = append(remaining, raw)
+	}
+	p.statements = remaining
+	return changed, nil
+}
+
+func readDriverPolicyStatement(raw json.RawMessage, resources []string) (driverPolicyStatement, error) {
+	var stmt driverPolicyStatement
+	if len(raw) == 0 || raw[0] != '{' {
+		return driverPolicyStatement{}, nil
+	}
+	if err := json.Unmarshal(raw, &stmt.fields); err != nil {
+		return driverPolicyStatement{}, fmt.Errorf("%w: %w", errInvalidBucketPolicy, err)
+	}
+	fixedSID := matchesJSONString(stmt.fields["Sid"], driverPolicySID)
+	if !fixedSID && !isLegacyPolicyStatement(stmt.fields, resources) {
+		return driverPolicyStatement{}, nil
+	}
+	if !stmt.readAWSPrincipals(fixedSID) {
+		if fixedSID {
+			return driverPolicyStatement{}, fmt.Errorf("%w: invalid AWS principal in statement %q", errInvalidBucketPolicy, driverPolicySID)
+		}
+		return driverPolicyStatement{}, nil
+	}
+	return stmt, nil
+}
+
+func isLegacyPolicyStatement(fields policyObject, resources []string) bool {
+	// Release 0.7.0 wrote only these four fields, with no Sid or restrictions.
+	if len(fields) != 4 || len(fields["Principal"]) == 0 ||
+		!matchesJSONString(fields["Effect"], "Allow") || !matchesJSONString(fields["Action"], "s3:*") {
+		return false
+	}
+	var actual []string
+	return json.Unmarshal(fields["Resource"], &actual) == nil && slices.Equal(actual, resources)
+}
+
+func matchesJSONString(raw json.RawMessage, want string) bool {
+	var got string
+	return len(raw) != 0 && raw[0] == '"' && json.Unmarshal(raw, &got) == nil && got == want
+}
+
+func (s *driverPolicyStatement) readAWSPrincipals(fixedSID bool) bool {
+	if json.Unmarshal(s.fields["Principal"], &s.principals) != nil || (!fixedSID && len(s.principals) != 1) {
+		return false
+	}
+	raw := s.principals["AWS"]
+	if len(raw) == 0 {
+		return false
+	}
+	if raw[0] == '[' {
+		return json.Unmarshal(raw, &s.aws) == nil
+	}
+	if fixedSID && raw[0] == '"' {
+		var principal string
+		if json.Unmarshal(raw, &principal) == nil {
+			s.aws = []string{principal}
+			return true
+		}
+	}
+	return false
+}
+
+func (s *driverPolicyStatement) marshal() (json.RawMessage, error) {
+	awsPrincipals, err := json.Marshal(s.aws)
+	if err != nil {
+		return nil, fmt.Errorf("marshal bucket policy principals: %w", err)
+	}
+	s.principals["AWS"] = awsPrincipals
+	principals, err := json.Marshal(s.principals)
+	if err != nil {
+		return nil, fmt.Errorf("marshal bucket policy principal: %w", err)
+	}
+	s.fields["Principal"] = principals
+	raw, err := json.Marshal(s.fields)
+	if err != nil {
+		return nil, fmt.Errorf("marshal bucket policy statement: %w", err)
+	}
+	return raw, nil
+}
+
+func bucketResources(bucket string) []string {
+	arn := "arn:aws:s3:::" + bucket
+	return []string{arn, arn + "/*"}
 }
 
 // CreateUser creates a new user via the versitygw Admin API.
@@ -414,13 +607,13 @@ func (c *Client) ListBuckets(ctx context.Context) ([]BucketInfo, error) {
 
 // adminRequest sends a PATCH request to the versitygw Admin API with SigV4 signing.
 func (c *Client) adminRequest(ctx context.Context, path string, queryParams map[string]string, body []byte) (*http.Response, error) {
-	url := c.adminEndpoint + path
+	endpoint := c.adminEndpoint + path
 	if len(queryParams) > 0 {
-		parts := make([]string, 0, len(queryParams))
+		query := make(url.Values, len(queryParams))
 		for k, v := range queryParams {
-			parts = append(parts, k+"="+v)
+			query.Set(k, v)
 		}
-		url += "?" + strings.Join(parts, "&")
+		endpoint += "?" + query.Encode()
 	}
 
 	var bodyReader io.Reader
@@ -428,7 +621,7 @@ func (c *Client) adminRequest(ctx context.Context, path string, queryParams map[
 		bodyReader = bytes.NewReader(body)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, url, bodyReader)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, endpoint, bodyReader)
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)
 	}

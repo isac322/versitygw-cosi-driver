@@ -3,12 +3,12 @@ package versitygw
 import (
 	"encoding/json"
 	"encoding/xml"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -234,170 +234,132 @@ func TestBucketPolicyStmtUnmarshalSinglePrincipal(t *testing.T) {
 	require.Equal(t, policyPrincipal{"AWS": {"user1"}}, stmt.Principal)
 }
 
-// TestBucketPolicyConstruction tests policy construction logic.
-func TestBucketPolicyConstruction(t *testing.T) {
+func TestBucketPolicyEditsPreserveForeignStatements(t *testing.T) {
 	t.Parallel()
 
-	// Helper: build a new bucket policy as PutBucketPolicy does for a new bucket.
-	newBucketPolicy := func(bucket, principal string) *BucketPolicy {
-		return &BucketPolicy{
-			Version: "2012-10-17",
-			Statement: []BucketPolicyStmt{
-				{
-					Effect:    "Allow",
-					Principal: policyPrincipal{"AWS": {principal}},
-					Action:    "s3:*",
-					Resource: []string{
-						"arn:aws:s3:::" + bucket,
-						fmt.Sprintf("arn:aws:s3:::%s/*", bucket),
-					},
-				},
-			},
+	const foreign = `{
+		"Sid":"ConditionalPublicRead","Effect":"Allow","Principal":"*","Action":["s3:GetObject"],
+		"Resource":"arn:aws:s3:::test-bucket/*","Condition":{"IpAddress":{"aws:SourceIp":"192.0.2.23/32"}}
+	},{
+		"Sid":"ForeignFullAccess","Effect":"Allow","Principal":{"AWS":["new-user"]},"Action":"s3:*",
+		"Resource":["arn:aws:s3:::test-bucket","arn:aws:s3:::test-bucket/*"]
+	},{
+		"Effect":"Allow","Principal":{"AWS":["new-user"]},"Action":"s3:*",
+		"Resource":["arn:aws:s3:::test-bucket","arn:aws:s3:::test-bucket/*"],
+		"Condition":{"Bool":{"aws:SecureTransport":"true"}}
+	},{
+		"Effect":"Allow","Principal":{"AWS":"new-user"},"Action":"s3:*",
+		"Resource":["arn:aws:s3:::test-bucket","arn:aws:s3:::test-bucket/*"]
+	},{
+		"Effect":"Deny","NotPrincipal":{"AWS":"other-user"},"Action":"s3:DeleteObject",
+		"Resource":"arn:aws:s3:::test-bucket/*"
+	}`
+	const driverGrant = `{
+		"Sid":"VersityGWCOSIDriver","Effect":"Allow","Principal":{"AWS":["new-user"]},"Action":"s3:*",
+		"Resource":["arn:aws:s3:::test-bucket","arn:aws:s3:::test-bucket/*"]
+	}`
+	const prefix = `{"Version":"2012-10-17","Id":"existing-policy","Extension":{"retain":true},"Statement":[`
+	const original = prefix + foreign + `]}`
+	client, store := newTestPolicyStore(t, original)
+
+	require.NoError(t, client.PutBucketPolicy(t.Context(), "test-bucket", "new-user"))
+	require.NoError(t, client.PutBucketPolicy(t.Context(), "test-bucket", "new-user"))
+
+	policy, writes := store.snapshot()
+	require.JSONEq(t, prefix+foreign+`,`+driverGrant+`]}`, policy)
+	require.Equal(t, []string{http.MethodPut}, writes, "replaying an existing grant must not rewrite the policy")
+
+	require.NoError(t, client.RemoveBucketPolicyPrincipal(t.Context(), "test-bucket", "new-user"))
+	require.NoError(t, client.RemoveBucketPolicyPrincipal(t.Context(), "test-bucket", "new-user"))
+
+	policy, writes = store.snapshot()
+	require.JSONEq(t, original, policy)
+	require.Equal(t, []string{http.MethodPut, http.MethodPut}, writes)
+}
+
+func TestRemoveBucketPolicyPrincipalFromLegacyAndFixedSID(t *testing.T) {
+	t.Parallel()
+
+	const legacy = `{"Effect":"Allow","Action":"s3:*",
+		"Resource":["arn:aws:s3:::test-bucket","arn:aws:s3:::test-bucket/*"],"Principal":{"AWS":["ba-a1b2c3d4","keep-user"]}}`
+	const fixed = `{"Sid":"VersityGWCOSIDriver","Effect":"Allow","Action":"s3:*",
+		"Resource":["arn:aws:s3:::test-bucket","arn:aws:s3:::test-bucket/*"],"Principal":{"AWS":["ba-a1b2c3d4"]}}`
+	const expected = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*",
+		"Resource":["arn:aws:s3:::test-bucket","arn:aws:s3:::test-bucket/*"],"Principal":{"AWS":["keep-user"]}}]}`
+	client, store := newTestPolicyStore(t, `{"Version":"2012-10-17","Statement":[`+legacy+`,`+fixed+`]}`)
+
+	require.NoError(t, client.RemoveBucketPolicyPrincipal(t.Context(), "test-bucket", "ba-a1b2c3d4"))
+
+	policy, writes := store.snapshot()
+	require.JSONEq(t, expected, policy)
+	require.Equal(t, []string{http.MethodPut}, writes)
+}
+
+func TestRemoveLastBucketPolicyPrincipalDeletesPolicy(t *testing.T) {
+	t.Parallel()
+
+	const original = `{"Version":"2012-10-17","Statement":[{"Sid":"VersityGWCOSIDriver","Effect":"Allow","Action":"s3:*",
+		"Resource":["arn:aws:s3:::test-bucket","arn:aws:s3:::test-bucket/*"],"Principal":{"AWS":["last-user"]}}]}`
+	client, store := newTestPolicyStore(t, original)
+
+	require.NoError(t, client.RemoveBucketPolicyPrincipal(t.Context(), "test-bucket", "last-user"))
+	require.NoError(t, client.RemoveBucketPolicyPrincipal(t.Context(), "test-bucket", "last-user"))
+
+	policy, writes := store.snapshot()
+	require.Empty(t, policy)
+	require.Equal(t, []string{http.MethodDelete}, writes)
+}
+
+type testPolicyStore struct {
+	mu       sync.Mutex
+	document string
+	writes   []string
+}
+
+func newTestPolicyStore(t *testing.T, document string) (*Client, *testPolicyStore) {
+	t.Helper()
+
+	store := &testPolicyStore{document: document}
+	srv := httptest.NewServer(store)
+	t.Cleanup(srv.Close)
+
+	return NewClient(srv.URL, srv.URL, "access", "secret"), store
+}
+
+func (s *testPolicyStore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	switch r.Method {
+	case http.MethodGet:
+		if s.document == "" {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `<Error><Code>NoSuchBucketPolicy</Code></Error>`)
+			return
 		}
+		_, _ = io.WriteString(w, s.document)
+	case http.MethodPut:
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		s.document = string(data)
+		s.writes = append(s.writes, r.Method)
+		w.WriteHeader(http.StatusNoContent)
+	case http.MethodDelete:
+		s.document = ""
+		s.writes = append(s.writes, r.Method)
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
+}
 
-	// TC-U-040: New policy with read-write actions
-	// The driver uses "s3:*" which covers all S3 actions including read-write.
-	t.Run("TC-U-040_new_policy_with_readwrite_actions", func(t *testing.T) {
-		t.Parallel()
-
-		policy := newBucketPolicy("test-bucket", "AKID001")
-		require.Equal(t, "2012-10-17", policy.Version)
-		require.Len(t, policy.Statement, 1)
-
-		stmt := policy.Statement[0]
-		require.Equal(t, "Allow", stmt.Effect)
-		require.Contains(t, stmt.Principal["AWS"], "AKID001")
-		// The driver grants "s3:*" which includes all operations (read + write)
-		require.Equal(t, "s3:*", stmt.Action)
-		require.Contains(t, stmt.Resource, "arn:aws:s3:::test-bucket")
-		require.Contains(t, stmt.Resource, "arn:aws:s3:::test-bucket/*")
-	})
-
-	// TC-U-041: Read-only actions subset check
-	// The driver always uses "s3:*" for simplicity; this test documents that behavior.
-	t.Run("TC-U-041_policy_action_covers_readonly", func(t *testing.T) {
-		t.Parallel()
-
-		policy := newBucketPolicy("test-bucket", "AKID001")
-		// "s3:*" is a wildcard that matches s3:GetObject and s3:ListBucket
-		require.Equal(t, "s3:*", policy.Statement[0].Action)
-	})
-
-	// TC-U-042: Write-only actions subset check
-	// The driver always uses "s3:*" for simplicity; this test documents that behavior.
-	t.Run("TC-U-042_policy_action_covers_writeonly", func(t *testing.T) {
-		t.Parallel()
-
-		policy := newBucketPolicy("test-bucket", "AKID001")
-		// "s3:*" is a wildcard that matches s3:PutObject
-		require.Equal(t, "s3:*", policy.Statement[0].Action)
-	})
-
-	// TC-U-043: Add principal to existing policy (merge)
-	t.Run("TC-U-043_add_principal_to_existing_policy", func(t *testing.T) {
-		t.Parallel()
-
-		policy := newBucketPolicy("test-bucket", "AKID001")
-		resource := policy.Statement[0].Resource
-
-		// Simulate PutBucketPolicy merge logic
-		merged := false
-		for i, stmt := range policy.Statement {
-			if stmt.Effect == "Allow" && stmt.Action == "s3:*" {
-				if !slices.Contains(policy.Statement[i].Principal["AWS"], "AKID002") {
-					policy.Statement[i].Principal["AWS"] = append(policy.Statement[i].Principal["AWS"], "AKID002")
-				}
-				merged = true
-				break
-			}
-		}
-		require.True(t, merged)
-		require.Len(t, policy.Statement, 1, "should merge into existing statement, not add a new one")
-		require.Contains(t, policy.Statement[0].Principal["AWS"], "AKID001")
-		require.Contains(t, policy.Statement[0].Principal["AWS"], "AKID002")
-		require.Equal(t, resource, policy.Statement[0].Resource)
-	})
-
-	// TC-U-044: Remove principal from multi-principal policy
-	t.Run("TC-U-044_remove_principal_from_multi_principal_policy", func(t *testing.T) {
-		t.Parallel()
-
-		policy := newBucketPolicy("test-bucket", "AKID001")
-		policy.Statement[0].Principal["AWS"] = append(policy.Statement[0].Principal["AWS"], "AKID002")
-
-		// Simulate RemoveBucketPolicyPrincipal logic
-		var remaining []BucketPolicyStmt
-		for _, stmt := range policy.Statement {
-			principals := stmt.Principal["AWS"]
-			filtered := slices.DeleteFunc(slices.Clone(principals), func(p string) bool {
-				return p == "AKID001"
-			})
-			if len(filtered) > 0 {
-				stmt.Principal["AWS"] = filtered
-				remaining = append(remaining, stmt)
-			}
-		}
-
-		require.Len(t, remaining, 1)
-		require.Equal(t, []string{"AKID002"}, remaining[0].Principal["AWS"])
-	})
-
-	// TC-U-045: Remove last principal from policy
-	t.Run("TC-U-045_remove_last_principal_from_policy", func(t *testing.T) {
-		t.Parallel()
-
-		policy := newBucketPolicy("test-bucket", "AKID001")
-
-		// Simulate RemoveBucketPolicyPrincipal logic
-		var remaining []BucketPolicyStmt
-		for _, stmt := range policy.Statement {
-			principals := stmt.Principal["AWS"]
-			filtered := slices.DeleteFunc(slices.Clone(principals), func(p string) bool {
-				return p == "AKID001"
-			})
-			if len(filtered) > 0 {
-				stmt.Principal["AWS"] = filtered
-				remaining = append(remaining, stmt)
-			}
-		}
-
-		// No remaining statements means the entire policy should be deleted
-		require.Empty(t, remaining)
-	})
-
-	// TC-U-046: Principal uses access key ID, not ARN
-	t.Run("TC-U-046_principal_uses_access_key_id_not_arn", func(t *testing.T) {
-		t.Parallel()
-
-		policy := newBucketPolicy("test-bucket", "AKIAIOSFODNN7EXAMPLE")
-		principals := policy.Statement[0].Principal["AWS"]
-		require.Len(t, principals, 1)
-		// Must be raw access key ID, NOT an ARN
-		require.Equal(t, "AKIAIOSFODNN7EXAMPLE", principals[0])
-		require.NotContains(t, principals[0], "arn:aws:iam::")
-	})
-
-	// TC-U-047: Resource format is correct
-	t.Run("TC-U-047_resource_format_is_correct", func(t *testing.T) {
-		t.Parallel()
-
-		policy := newBucketPolicy("my-bucket", "AKID001")
-		resources := policy.Statement[0].Resource
-		require.Len(t, resources, 2)
-		require.Equal(t, "arn:aws:s3:::my-bucket", resources[0])
-		require.Equal(t, "arn:aws:s3:::my-bucket/*", resources[1])
-	})
-
-	// TC-U-048: Actions map for each access mode
-	// The driver uses "s3:*" for all grant operations (no per-mode differentiation).
-	t.Run("TC-U-048_actions_map_for_all_access_modes", func(t *testing.T) {
-		t.Parallel()
-
-		policy := newBucketPolicy("test-bucket", "AKID001")
-		// The driver always uses "s3:*" which covers ReadOnly, WriteOnly, and ReadWrite
-		require.Equal(t, "s3:*", policy.Statement[0].Action)
-	})
+func (s *testPolicyStore) snapshot() (document string, writes []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.document, slices.Clone(s.writes)
 }
 
 func TestParseAdminError(t *testing.T) {
