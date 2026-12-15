@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0-rc.1] - 2026-12-15
+
 This release supports COSI `v1alpha2` only. Clusters on COSI `v1alpha1` should
 stay on app 0.7.x and chart 0.5.x (branch `release-0.7`). There is no in-place
 upgrade; see the README for the migration steps.
@@ -444,7 +446,8 @@ upgrade; see the README for the migration steps.
 - GitHub Actions CI/CD pipeline with container image and Helm chart releases.
 - Dockerfile with multi-stage build and security hardening.
 
-[Unreleased]: https://github.com/isac322/versitygw-cosi-driver/compare/app-v0.7.0...HEAD
+[Unreleased]: https://github.com/isac322/versitygw-cosi-driver/compare/app-v0.8.0-rc.1...HEAD
+[0.8.0-rc.1]: https://github.com/isac322/versitygw-cosi-driver/compare/app-v0.7.0...app-v0.8.0-rc.1
 [0.7.0]: https://github.com/isac322/versitygw-cosi-driver/compare/app-v0.6.0...app-v0.7.0
 [0.6.0]: https://github.com/isac322/versitygw-cosi-driver/compare/app-v0.5.1...app-v0.6.0
 [0.5.1]: https://github.com/isac322/versitygw-cosi-driver/compare/app-v0.5.0...app-v0.5.1
