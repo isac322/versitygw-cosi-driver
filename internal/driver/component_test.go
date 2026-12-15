@@ -2,15 +2,19 @@ package driver_test
 
 import (
 	"context"
+	"encoding/xml"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/versity/versitygw/auth"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"k8s.io/klog/v2"
@@ -242,19 +246,10 @@ func TestBucketInfoUsesConfiguredRegion(t *testing.T) {
 func TestGrantDoesNotLogSecret(t *testing.T) {
 	t.Parallel()
 
-	backend := newBackendProbe(t, func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodHead, r.Method == http.MethodPut && r.URL.Query().Has("policy"):
-			w.WriteHeader(http.StatusOK)
-		case r.Method == http.MethodGet && r.URL.Query().Has("policy"):
-			w.WriteHeader(http.StatusNotFound)
-			_, _ = io.WriteString(w, `<Error><Code>NoSuchBucketPolicy</Code><Message>No policy exists</Message></Error>`)
-		case r.Method == http.MethodPatch && r.URL.Path == "/create-user":
-			w.WriteHeader(http.StatusCreated)
-		default:
-			w.WriteHeader(http.StatusNotImplemented)
-		}
-	})
+	var stored atomic.Pointer[string]
+	backend := newAccessBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		serveStoredPolicy(w, r, &stored)
+	}, nil)
 	server := componentServer(backend.endpoint)
 	logs := new(ktesting.BufferTL)
 	logger := ktesting.NewLogger(logs, ktesting.NewConfig(ktesting.Verbosity(10)))
@@ -268,6 +263,288 @@ func TestGrantDoesNotLogSecret(t *testing.T) {
 	output := logs.String()
 	require.Contains(t, output, "DriverGrantBucketAccess", "grant log was not captured")
 	require.NotContains(t, output, secret, "grant logs must not contain the secret")
+}
+
+func TestGrantAndRevokeInvalidPolicy(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		policy  string
+		anyOnly bool
+	}{
+		{name: "invalid_json", policy: `{"Statement":[`},
+		{name: "malformed_statement", policy: `{"Statement":[null]}`},
+		{name: "trailing_data", policy: `{"Statement":[]} true`},
+		{name: "any_only", policy: `{"Statement":[`, anyOnly: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			const bucket = "test-bucket"
+			backend := newAccessBackend(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet {
+					w.WriteHeader(http.StatusMethodNotAllowed)
+					return
+				}
+				_, _ = io.WriteString(w, tt.policy)
+			}, nil)
+			server := componentServer(backend.endpoint)
+			req := componentGrantRequest(bucket)
+			if tt.anyOnly {
+				req.GetBuckets()[0].ObjectDataAccessMode = &cosi.AccessMode{Mode: cosi.AccessMode_ANY}
+			}
+
+			_, err := server.DriverGrantBucketAccess(t.Context(), req)
+			require.ErrorContains(t, err, versitygw.ErrInvalidPolicy.Error())
+			require.Nil(t, backend.account.Load(), "grant must roll back the account it created")
+			require.EqualValues(t, 2, backend.writes.Load(), "grant must only create and roll back the account")
+
+			backend.account.Store(&auth.Account{Access: req.GetAccountId(), Role: auth.RoleUser})
+			_, err = server.DriverRevokeBucketAccess(t.Context(), &cosi.DriverRevokeBucketAccessRequest{
+				AccountId: req.GetAccountId(),
+				Buckets:   []*cosi.DriverRevokeBucketAccessRequest_AccessedBucket{{BucketId: bucket}},
+			})
+			require.NoError(t, err)
+			require.Nil(t, backend.account.Load(), "revoke must delete the account despite the invalid policy")
+			require.EqualValues(t, 3, backend.writes.Load(), "revoke must leave the invalid policy untouched")
+		})
+	}
+}
+
+func TestGrantRetainsAccountWhenPolicyMayHavePersisted(t *testing.T) {
+	t.Parallel()
+
+	const (
+		grantFields = `"Principal":{"AWS":["ba-test-account"]},"Action":["s3:GetObject"],"Resource":["arn:aws:s3:::failing-bucket/*"]}`
+		withoutSID  = `{"Effect":"Allow",` + grantFields
+		altered     = `{"Sid":"cosibatestaccount","Effect":"Deny",` + grantFields
+	)
+	tests := []struct {
+		name           string
+		readBackPolicy string
+		persistEarlier bool
+		wantCode       codes.Code
+	}{
+		{name: "earlier_bucket_persisted", persistEarlier: true, wantCode: codes.FailedPrecondition},
+		{name: "invalid_read_back_policy", readBackPolicy: `{"Statement":`, wantCode: codes.Internal},
+		{name: "invalid_read_back_statement", readBackPolicy: `{"Statement":["bad"]}`, wantCode: codes.Internal},
+		{name: "missing_read_back_sid", readBackPolicy: `{"Statement":[` + withoutSID + `]}`, wantCode: codes.FailedPrecondition},
+		{name: "altered_read_back_statement", readBackPolicy: `{"Statement":[` + altered + `]}`, wantCode: codes.FailedPrecondition},
+		{name: "duplicate_read_back_statement", readBackPolicy: `{"Statement":[` + altered + `,` + altered + `]}`, wantCode: codes.FailedPrecondition},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			const first, failing = "first-bucket", "failing-bucket"
+			var stored atomic.Pointer[string]
+			var wroteFailing atomic.Bool
+			backend := newAccessBackend(t, func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/"+first:
+					serveStoredPolicy(w, r, &stored)
+				case r.Method == http.MethodPut:
+					wroteFailing.Store(true)
+					w.WriteHeader(http.StatusNoContent)
+				case wroteFailing.Load() && tt.readBackPolicy != "":
+					_, _ = io.WriteString(w, tt.readBackPolicy)
+				default:
+					writeMissingPolicy(w)
+				}
+			}, nil)
+			server := componentServer(backend.endpoint)
+			req := componentGrantRequest(failing)
+			if tt.persistEarlier {
+				req = componentGrantRequest(first, failing)
+			}
+
+			_, err := server.DriverGrantBucketAccess(t.Context(), req)
+			require.Equal(t, tt.wantCode, status.Code(err))
+			account := backend.account.Load()
+			require.NotNil(t, account, "a policy may still refer to the account")
+			require.Equal(t, req.GetAccountId(), account.Access)
+			if tt.persistEarlier {
+				require.NotNil(t, stored.Load(), "grant must retain the first bucket's persisted policy")
+			} else {
+				require.ErrorContains(t, err, versitygw.ErrPolicyVerification.Error())
+			}
+		})
+	}
+}
+
+func TestGrantRollbackSerializesSameAccountOperations(t *testing.T) {
+	t.Parallel()
+
+	for _, operation := range []string{"retry", "revoke"} {
+		t.Run(operation, func(t *testing.T) {
+			t.Parallel()
+
+			const firstBucket, followUpBucket = "first-bucket", "follow-up-bucket"
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			rollbackStarted := make(chan struct{})
+			unblock := make(chan struct{})
+			releaseRollback := sync.OnceFunc(func() { close(unblock) })
+			defer releaseRollback()
+			var deletes atomic.Int64
+			var policy atomic.Pointer[string]
+			backend := newAccessBackend(t, func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/"+followUpBucket:
+					serveStoredPolicy(w, r, &policy)
+				case r.Method == http.MethodPut:
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					writeMissingPolicy(w)
+				}
+			}, func(ctx context.Context) {
+				if deletes.Add(1) == 1 {
+					close(rollbackStarted)
+					select {
+					case <-unblock:
+					case <-ctx.Done():
+					}
+				}
+			})
+			server := componentServer(backend.endpoint)
+			req := componentGrantRequest(firstBucket)
+			failed := make(chan error, 1)
+			go func() {
+				_, err := server.DriverGrantBucketAccess(ctx, req)
+				failed <- err
+			}()
+			select {
+			case <-rollbackStarted:
+			case err := <-failed:
+				t.Fatalf("grant returned before attempting rollback: %v", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+
+			type result struct {
+				secret string
+				err    error
+			}
+			followUp := make(chan result, 1)
+			go func() {
+				if operation == "revoke" {
+					_, err := server.DriverRevokeBucketAccess(ctx, &cosi.DriverRevokeBucketAccessRequest{
+						AccountId: req.GetAccountId(),
+						Buckets:   []*cosi.DriverRevokeBucketAccessRequest_AccessedBucket{{BucketId: followUpBucket}},
+					})
+					followUp <- result{err: err}
+					return
+				}
+				resp, err := server.DriverGrantBucketAccess(ctx, componentGrantRequest(followUpBucket))
+				followUp <- result{secret: resp.GetCredentials().GetS3().GetAccessSecretKey(), err: err}
+			}()
+			require.Eventually(t, func() bool {
+				return driver.AccountLockUsersForTest(server, req.GetAccountId()) == 2
+			}, 2*time.Second, time.Millisecond, "follow-up on another bucket must wait for the account lock")
+			releaseRollback()
+
+			require.Equal(t, codes.FailedPrecondition, status.Code(awaitAccessTestResult(ctx, t, failed)))
+			got := awaitAccessTestResult(ctx, t, followUp)
+			require.NoError(t, got.err)
+			require.EqualValues(t, 1, deletes.Load())
+			account := backend.account.Load()
+			if operation == "revoke" {
+				require.Nil(t, account)
+			} else {
+				require.NotNil(t, account, "rollback must not delete the successful retry's account")
+				require.Equal(t, account.Secret, got.secret)
+			}
+		})
+	}
+}
+
+func awaitAccessTestResult[T any](ctx context.Context, t *testing.T, completed <-chan T) T {
+	t.Helper()
+
+	select {
+	case result := <-completed:
+		return result
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+		var zero T
+		return zero
+	}
+}
+
+type accessBackend struct {
+	*backendProbe
+	account atomic.Pointer[auth.Account]
+}
+
+func newAccessBackend(t *testing.T, policy http.HandlerFunc, beforeDelete func(context.Context)) *accessBackend {
+	t.Helper()
+
+	b := new(accessBackend)
+	b.backendProbe = newBackendProbe(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodHead:
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPatch && r.URL.Path == "/create-user":
+			var account auth.Account
+			if err := xml.NewDecoder(r.Body).Decode(&account); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if !b.account.CompareAndSwap(nil, &account) {
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodPatch && r.URL.Path == "/list-users":
+			var result auth.ListUserAccountsResult
+			if account := b.account.Load(); account != nil {
+				result.Accounts = []auth.Account{*account}
+			}
+			_ = xml.NewEncoder(w).Encode(result)
+		case r.Method == http.MethodPatch && r.URL.Path == "/delete-user":
+			if beforeDelete != nil {
+				beforeDelete(r.Context())
+			}
+			if account := b.account.Load(); account != nil && account.Access == r.URL.Query().Get("access") {
+				b.account.CompareAndSwap(account, nil)
+			}
+			w.WriteHeader(http.StatusOK)
+		case r.URL.Query().Has("policy"):
+			policy(w, r)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	})
+	return b
+}
+
+func serveStoredPolicy(w http.ResponseWriter, r *http.Request, stored *atomic.Pointer[string]) {
+	switch r.Method {
+	case http.MethodGet:
+		if policy := stored.Load(); policy != nil {
+			_, _ = io.WriteString(w, *policy)
+		} else {
+			writeMissingPolicy(w)
+		}
+	case http.MethodPut:
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		policy := string(body)
+		stored.Store(&policy)
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func writeMissingPolicy(w http.ResponseWriter) {
+	w.WriteHeader(http.StatusNotFound)
+	_, _ = io.WriteString(w, `<Error><Code>NoSuchBucketPolicy</Code><Message>No policy exists</Message></Error>`)
 }
 
 func componentGrantRequest(ids ...string) *cosi.DriverGrantBucketAccessRequest {

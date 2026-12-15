@@ -6,13 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"reflect"
 	"strings"
 	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	smithy "github.com/aws/smithy-go"
+	"github.com/versity/versitygw/auth"
 )
 
 // VersityGW uses MalformedPolicy for both size and validation errors.
@@ -83,42 +84,46 @@ type accessStatement struct {
 
 // SetAccessStatement replaces the principal's driver-owned statement. No actions removes it.
 func (c *Client) SetAccessStatement(ctx context.Context, bucket, principal string, actions, resources []string) error {
+	sid := StatementSID(principal)
 	if len(actions) == 0 {
-		return c.RemoveAccessStatement(ctx, bucket, principal)
+		return c.updateAccessStatement(ctx, bucket, principal, sid, nil, false)
 	}
 	if resources == nil {
 		resources = []string{}
 	}
-	sid := StatementSID(principal)
 	statement := accessStatement{SID: sid, Effect: "Allow", Action: actions, Resource: resources}
 	statement.Principal.AWS[0] = principal
 	encoded, err := json.Marshal(statement)
 	if err != nil {
 		return fmt.Errorf("encode access statement for bucket %q: %w", bucket, err)
 	}
-	return c.updateAccessStatement(ctx, bucket, sid, encoded)
+	return c.updateAccessStatement(ctx, bucket, principal, sid, encoded, false)
 }
 
 // RemoveAccessStatement removes only the principal's driver-owned statement.
+// It leaves malformed policies untouched so account revocation can proceed.
 func (c *Client) RemoveAccessStatement(ctx context.Context, bucket, principal string) error {
-	return c.updateAccessStatement(ctx, bucket, StatementSID(principal), nil)
+	return c.updateAccessStatement(ctx, bucket, principal, StatementSID(principal), nil, true)
 }
 
-func (c *Client) updateAccessStatement(ctx context.Context, bucket, sid string, replacement json.RawMessage) error {
+func (c *Client) updateAccessStatement(ctx context.Context, bucket, principal, sid string, replacement json.RawMessage, suppressInvalidPolicy bool) error {
 	key := bucketPolicyKey{endpoint: c.s3Endpoint, bucket: bucket}
 	lock := lockBucketPolicy(key)
 	defer unlockBucketPolicy(key, lock)
 
 	policy, err := c.getBucketPolicy(ctx, bucket)
+	var changed bool
+	if err == nil {
+		changed, err = policy.replaceStatement(sid, replacement)
+		if err != nil {
+			err = fmt.Errorf("read policy statements for bucket %q: %w", bucket, err)
+		}
+	}
 	if err != nil {
-		if replacement == nil && errors.Is(err, ErrNoSuchBucket) {
+		if replacement == nil && (errors.Is(err, ErrNoSuchBucket) || suppressInvalidPolicy && errors.Is(err, ErrInvalidPolicy)) {
 			return nil
 		}
 		return err
-	}
-	changed, err := policy.replaceStatement(sid, replacement)
-	if err != nil {
-		return fmt.Errorf("read policy statements for bucket %q: %w", bucket, err)
 	}
 	if !changed {
 		return nil
@@ -126,11 +131,38 @@ func (c *Client) updateAccessStatement(ctx context.Context, bucket, sid string, 
 	if len(policy.statements) == 0 {
 		return c.deleteBucketPolicy(ctx, bucket)
 	}
-	err = c.putBucketPolicy(ctx, bucket, policy.encode())
-	if replacement == nil && errors.Is(err, ErrNoSuchBucket) {
+	if err := c.putBucketPolicy(ctx, bucket, policy.encode()); err != nil {
+		if replacement == nil && errors.Is(err, ErrNoSuchBucket) {
+			return nil
+		}
+		return err
+	}
+	if replacement == nil {
 		return nil
 	}
-	return err
+
+	persisted, err := c.getBucketPolicy(ctx, bucket)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrPolicyVerification, err)
+	}
+	matched, count, err := persisted.matchingStatements(sid)
+	if err != nil {
+		return fmt.Errorf("verify policy for bucket %q: %w: %w", bucket, ErrPolicyVerification, err)
+	}
+	if count == 1 && equalPolicyStatements(matched, replacement) {
+		return nil
+	}
+	if count == 0 {
+		// A gateway can drop the SID without dropping the account reference.
+		referenced, err := persisted.referencesPrincipal(principal)
+		if err != nil {
+			return fmt.Errorf("verify policy for bucket %q: %w: %w", bucket, ErrPolicyVerification, err)
+		}
+		if !referenced {
+			return fmt.Errorf("verify policy for bucket %q: %w", bucket, ErrPolicyNotPersisted)
+		}
+	}
+	return fmt.Errorf("verify policy for bucket %q: %w: %w", bucket, ErrPolicyNotPersisted, ErrPolicyVerification)
 }
 
 func (c *Client) getBucketPolicy(ctx context.Context, bucket string) (policyDocument, error) {
@@ -147,7 +179,7 @@ func (c *Client) getBucketPolicy(ctx context.Context, bucket string) (policyDocu
 	}
 	policy, err := decodeBucketPolicy(aws.ToString(resp.Policy))
 	if err != nil {
-		return policyDocument{}, fmt.Errorf("decode policy for bucket %q: %w", bucket, err)
+		return policyDocument{}, fmt.Errorf("decode policy for bucket %q: %w: %w", bucket, ErrInvalidPolicy, err)
 	}
 	return policy, nil
 }
@@ -192,10 +224,14 @@ type policyDocument struct {
 
 func decodeBucketPolicy(body string) (policyDocument, error) {
 	var policy policyDocument
+	decoder := json.NewDecoder(strings.NewReader(body))
 	// VersityGW matches the top-level Statement field case-insensitively.
-	span, err := decodeJSONField(strings.NewReader(body), "Statement", true, &policy.statements)
+	span, err := decodeJSONField(decoder, "Statement", true, &policy.statements)
 	if err != nil {
 		return policyDocument{}, err
+	}
+	if strings.Trim(body[decoder.InputOffset():], " \t\r\n") != "" {
+		return policyDocument{}, errors.New("unexpected data after bucket policy object")
 	}
 	if policy.statements == nil {
 		return policyDocument{}, errors.New("bucket policy has no Statement array")
@@ -209,12 +245,11 @@ func (p *policyDocument) replaceStatement(sid string, replacement json.RawMessag
 	updated := p.statements[:0]
 	found, changed := false, false
 	for _, statement := range p.statements {
-		var rawSID json.RawMessage
-		if _, err := decodeJSONField(bytes.NewReader(statement), "Sid", false, &rawSID); err != nil {
+		currentSID, err := decodeStatementSID(statement)
+		if err != nil {
 			return false, err
 		}
-		var currentSID string
-		if len(rawSID) == 0 || json.Unmarshal(rawSID, &currentSID) != nil || currentSID != sid {
+		if currentSID != sid {
 			updated = append(updated, statement)
 			continue
 		}
@@ -232,6 +267,62 @@ func (p *policyDocument) replaceStatement(sid string, replacement json.RawMessag
 	}
 	p.statements = updated
 	return changed, nil
+}
+
+func (p *policyDocument) matchingStatements(sid string) (matched json.RawMessage, count int, err error) {
+	for _, statement := range p.statements {
+		currentSID, err := decodeStatementSID(statement)
+		if err != nil {
+			return nil, 0, err
+		}
+		if currentSID == sid {
+			matched = statement
+			count++
+		}
+	}
+	return matched, count, nil
+}
+
+func (p *policyDocument) referencesPrincipal(principal string) (bool, error) {
+	for _, statement := range p.statements {
+		var fields struct {
+			Principal auth.Principals
+		}
+		if err := json.Unmarshal(statement, &fields); err != nil {
+			return false, fmt.Errorf("decode policy statement principal: %w: %w", ErrInvalidPolicy, err)
+		}
+		if _, found := fields.Principal[principal]; found {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func decodeStatementSID(statement json.RawMessage) (string, error) {
+	var rawSID json.RawMessage
+	decoder := json.NewDecoder(bytes.NewReader(statement))
+	if _, err := decodeJSONField(decoder, "Sid", false, &rawSID); err != nil {
+		return "", fmt.Errorf("decode policy statement: %w: %w", ErrInvalidPolicy, err)
+	}
+	// VersityGW ignores Sid. Only strings can identify a driver-owned statement.
+	if len(rawSID) == 0 || rawSID[0] != '"' {
+		return "", nil
+	}
+	var sid string
+	if err := json.Unmarshal(rawSID, &sid); err != nil {
+		return "", fmt.Errorf("decode policy statement Sid: %w: %w", ErrInvalidPolicy, err)
+	}
+	return sid, nil
+}
+
+func equalPolicyStatements(got, want json.RawMessage) bool {
+	if bytes.Equal(got, want) {
+		return true
+	}
+	var decodedGot, decodedWant any
+	return json.Unmarshal(got, &decodedGot) == nil &&
+		json.Unmarshal(want, &decodedWant) == nil &&
+		reflect.DeepEqual(decodedGot, decodedWant)
 }
 
 func (p *policyDocument) encode() string {
@@ -264,8 +355,7 @@ type discardedJSON struct{}
 func (*discardedJSON) UnmarshalJSON([]byte) error { return nil }
 
 // decodeJSONField decodes only the requested field, retaining its last value and offsets.
-func decodeJSONField(reader io.Reader, field string, fold bool, value any) (jsonFieldSpan, error) {
-	decoder := json.NewDecoder(reader)
+func decodeJSONField(decoder *json.Decoder, field string, fold bool, value any) (jsonFieldSpan, error) {
 	opening, err := decoder.Token()
 	if err != nil {
 		return jsonFieldSpan{}, fmt.Errorf("read JSON object: %w", err)
