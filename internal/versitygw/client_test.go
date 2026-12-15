@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -126,6 +127,8 @@ func TestBucketErrorMapping(t *testing.T) {
 		{name: "head_missing", call: (*Client).HeadBucket, status: http.StatusNotFound, want: ErrNoSuchBucket},
 		{name: "head_forbidden", call: (*Client).HeadBucket, status: http.StatusForbidden, wantErr: true},
 		{name: "delete_missing", call: (*Client).DeleteBucket, status: http.StatusNotFound, code: "NoSuchBucket"},
+		{name: "delete_not_found", call: (*Client).DeleteBucket, status: http.StatusNotFound, code: "NotFound"},
+		{name: "delete_bare_404", call: (*Client).DeleteBucket, status: http.StatusNotFound},
 		{name: "delete_nonempty", call: (*Client).DeleteBucket, status: http.StatusConflict, code: "BucketNotEmpty", want: ErrBucketNotEmpty},
 		{name: "delete_owner_mismatch", call: (*Client).DeleteBucket, status: http.StatusForbidden, code: "AccessDenied", want: ErrBucketOwnerMismatch},
 		{name: "delete_bare_403", call: (*Client).DeleteBucket, status: http.StatusForbidden, want: ErrBucketOwnerMismatch},
@@ -188,18 +191,20 @@ func TestSetAccessStatementPreservesPolicy(t *testing.T) {
 		other     = `{"sid":"cosibaalice", "Effect":"Deny","Principal":"*","Action":"s3:DeleteObject","Resource":"arn:aws:s3:::test-bucket/*"}`
 	)
 	initial := before + "[" + foreign + "," + old + "," + other + "," + old + "]" + after
-	puts := make(chan string, 1)
+	var stored atomic.Pointer[string]
+	stored.Store(&initial)
 	c := newTestS3Client(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
-			_, _ = io.WriteString(w, initial)
+			_, _ = io.WriteString(w, *stored.Load())
 		case http.MethodPut:
 			body, err := io.ReadAll(r.Body)
 			if err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			puts <- string(body)
+			updated := string(body)
+			stored.Store(&updated)
 			w.WriteHeader(http.StatusNoContent)
 		default:
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -207,8 +212,7 @@ func TestSetAccessStatementPreservesPolicy(t *testing.T) {
 	})
 
 	require.NoError(t, c.SetAccessStatement(t.Context(), bucket, principal, []string{"s3:PutObject"}, []string{"arn:aws:s3:::test-bucket/*"}))
-	require.Len(t, puts, 1)
-	updated := <-puts
+	updated := *stored.Load()
 	require.Contains(t, updated, before+"[")
 	require.Contains(t, updated, "]"+after)
 
@@ -220,6 +224,128 @@ func TestSetAccessStatementPreservesPolicy(t *testing.T) {
 	require.Equal(t, foreign, string(policy.Statement[0])) //nolint:testifylint // byte-for-byte preservation is the property under test
 	require.JSONEq(t, `{"Sid":"cosibaalice","Effect":"Allow","Principal":{"AWS":["ba-alice"]},"Action":["s3:PutObject"],"Resource":["arn:aws:s3:::test-bucket/*"]}`, string(policy.Statement[1]))
 	require.Equal(t, other, string(policy.Statement[2])) //nolint:testifylint // byte-for-byte preservation is the property under test
+}
+
+func TestSetAccessStatementVerifiesPersistence(t *testing.T) {
+	t.Parallel()
+
+	const (
+		bucket    = "test-bucket"
+		principal = "ba-alice"
+		statement = `{"Sid":"cosibaalice","Effect":"Allow","Principal":{"AWS":["ba-alice"]},"Action":["s3:ListBucket"],"Resource":["arn:aws:s3:::test-bucket"]}`
+		exact     = `{"Statement":[` + statement + `]}`
+	)
+	tests := []struct {
+		name     string
+		readBack string
+		code     string
+		status   int
+		replay   bool
+		want     error
+	}{
+		{name: "changed_grant", readBack: exact},
+		{name: "exact_replay", replay: true},
+		{name: "no_policy", status: http.StatusNotFound, code: "NoSuchBucketPolicy", want: ErrPolicyNotPersisted},
+		{name: "missing_statement", readBack: `{"Statement":[]}`, want: ErrPolicyNotPersisted},
+		{name: "changed_statement", readBack: strings.Replace(exact, "s3:ListBucket", "s3:GetBucketLocation", 1), want: ErrPolicyNotPersisted},
+		{name: "duplicate_statement", readBack: `{"Statement":[` + statement + `,` + statement + `]}`, want: ErrPolicyNotPersisted},
+		{name: "malformed_statement", readBack: `{"Statement":[null]}`, want: ErrPolicyNotPersisted},
+		{name: "read_back_error", status: http.StatusForbidden, code: "AccessDenied", want: ErrPolicyVerification},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			methods := make(chan string, 4)
+			var firstRead atomic.Bool
+			c := newTestS3Client(t, func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case methods <- r.Method:
+				default:
+					t.Error("unexpected extra policy request", r.Method)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				switch r.Method {
+				case http.MethodGet:
+					if !firstRead.Swap(true) {
+						if tt.replay {
+							_, _ = io.WriteString(w, exact)
+						} else {
+							writeS3Error(w, http.StatusNotFound, "NoSuchBucketPolicy", "Missing policy")
+						}
+						return
+					}
+					if tt.code != "" {
+						writeS3Error(w, tt.status, tt.code, tt.code)
+						return
+					}
+					_, _ = io.WriteString(w, tt.readBack)
+				case http.MethodPut:
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				}
+			})
+
+			err := c.SetAccessStatement(t.Context(), bucket, principal, []string{"s3:ListBucket"}, []string{"arn:aws:s3:::test-bucket"})
+			if tt.want == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, tt.want)
+			}
+			if tt.status == http.StatusForbidden {
+				require.NotErrorIs(t, err, ErrPolicyNotPersisted)
+				var apiErr smithy.APIError
+				require.ErrorAs(t, err, &apiErr)
+				require.Equal(t, tt.code, apiErr.ErrorCode())
+			}
+
+			wantMethods := []string{http.MethodGet, http.MethodPut, http.MethodGet}
+			if tt.replay {
+				wantMethods = wantMethods[:1]
+			}
+			require.Len(t, methods, len(wantMethods))
+			for _, method := range wantMethods {
+				require.Equal(t, method, <-methods)
+			}
+		})
+	}
+}
+
+func TestAccessStatementRejectsInvalidPolicyOnGrantOnly(t *testing.T) {
+	t.Parallel()
+
+	const bucket, principal = "test-bucket", "ba-alice"
+	tests := []struct {
+		name string
+		body string
+	}{
+		{name: "invalid_json", body: `{"Statement":[`},
+		{name: "malformed_statement", body: `{"Statement":[null]}`},
+		{name: "malformed_sid", body: `{"Statement":[{"Sid":42}]}`},
+		{name: "trailing_data", body: `{"Statement":[]} true`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var writes atomic.Int64
+			c := newTestS3Client(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet {
+					writes.Add(1)
+					w.WriteHeader(http.StatusMethodNotAllowed)
+					return
+				}
+				_, _ = io.WriteString(w, tt.body)
+			})
+
+			require.ErrorIs(t, c.SetAccessStatement(t.Context(), bucket, principal, []string{"s3:ListBucket"}, []string{"arn:aws:s3:::test-bucket"}), ErrInvalidPolicy)
+			require.ErrorIs(t, c.SetAccessStatement(t.Context(), bucket, principal, nil, nil), ErrInvalidPolicy)
+			require.NoError(t, c.RemoveAccessStatement(t.Context(), bucket, principal))
+			require.Zero(t, writes.Load(), "invalid policies must remain unchanged")
+		})
+	}
 }
 
 func TestRemoveAccessStatementDeletesEmptyPolicy(t *testing.T) {

@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"sync"
+	"time"
 
 	"github.com/aws/smithy-go"
 	"github.com/versity/versitygw/auth"
@@ -17,6 +19,11 @@ import (
 	"github.com/isac322/versitygw-cosi-driver/internal/versitygw"
 )
 
+type accountLock struct {
+	sync.Mutex
+	users int
+}
+
 // ProvisionerServer implements the COSI ProvisionerServer interface.
 type ProvisionerServer struct {
 	cosi.UnimplementedProvisionerServer
@@ -24,6 +31,9 @@ type ProvisionerServer struct {
 	client     *versitygw.Client
 	s3Endpoint string
 	region     string
+
+	accountLocksMu sync.Mutex
+	accountLocks   map[string]*accountLock
 }
 
 // NewProvisionerServer creates a server that advertises s3Endpoint and region to bucket consumers.
@@ -32,6 +42,33 @@ func NewProvisionerServer(client *versitygw.Client, s3Endpoint, region string) *
 		region = config.DefaultRegion
 	}
 	return &ProvisionerServer{client: client, s3Endpoint: s3Endpoint, region: region}
+}
+
+// Hold the account lock before acquiring any bucket policy locks.
+func (s *ProvisionerServer) lockAccount(accountID string) *accountLock {
+	s.accountLocksMu.Lock()
+	lock := s.accountLocks[accountID]
+	if lock == nil {
+		if s.accountLocks == nil {
+			s.accountLocks = make(map[string]*accountLock)
+		}
+		lock = new(accountLock)
+		s.accountLocks[accountID] = lock
+	}
+	lock.users++
+	s.accountLocksMu.Unlock()
+	lock.Lock()
+	return lock
+}
+
+func (s *ProvisionerServer) unlockAccount(accountID string, lock *accountLock) {
+	lock.Unlock()
+	s.accountLocksMu.Lock()
+	lock.users--
+	if lock.users == 0 {
+		delete(s.accountLocks, accountID)
+	}
+	s.accountLocksMu.Unlock()
 }
 
 // DriverCreateBucket provisions the specified bucket if it is not already owned by the driver.
@@ -98,19 +135,27 @@ func (s *ProvisionerServer) DriverGrantBucketAccess(ctx context.Context, req *co
 			return nil, bucketRPCError(err, "get bucket before grant", id)
 		}
 	}
-	secret, err := s.getOrCreateAccessSecret(ctx, accountID)
+
+	lock := s.lockAccount(accountID)
+	defer s.unlockAccount(accountID, lock)
+
+	secret, created, err := s.getOrCreateAccessSecret(ctx, accountID)
 	if err != nil {
 		return nil, err
 	}
 
-	// Keep the account and any successful policy changes on failure, so retries can converge.
+	persistedAny := false
 	granted := make([]*cosi.DriverGrantBucketAccessResponse_AccessGrantedBucket, 0, len(buckets))
 	for _, bucket := range buckets {
 		id := bucket.GetBucketId()
 		actions, resources := policyStatementForModes(bucket)
 		if err := s.client.SetAccessStatement(ctx, id, accountID, actions, resources); err != nil {
+			if created && !persistedAny && canRollbackAccessAccount(err) {
+				s.rollbackAccessAccount(ctx, accountID)
+			}
 			return nil, bucketRPCError(err, "set access statement", id)
 		}
+		persistedAny = persistedAny || len(actions) > 0
 		granted = append(granted, &cosi.DriverGrantBucketAccessResponse_AccessGrantedBucket{
 			BucketId:   id,
 			BucketInfo: s.bucketInfo(id),
@@ -138,6 +183,9 @@ func (s *ProvisionerServer) DriverRevokeBucketAccess(ctx context.Context, req *c
 		}
 	}
 	klog.FromContext(ctx).V(4).Info("DriverRevokeBucketAccess", "buckets", len(buckets))
+
+	lock := s.lockAccount(accountID)
+	defer s.unlockAccount(accountID, lock)
 
 	account, err := s.client.GetUser(ctx, accountID)
 	absent := errors.Is(err, auth.ErrNoSuchUser)
@@ -174,30 +222,50 @@ func (s *ProvisionerServer) bucketInfo(bucket string) *cosi.BucketInfo {
 	}}
 }
 
-func (s *ProvisionerServer) getOrCreateAccessSecret(ctx context.Context, accountID string) (string, error) {
+func (s *ProvisionerServer) getOrCreateAccessSecret(ctx context.Context, accountID string) (secret string, created bool, err error) {
 	var random [20]byte
 	_, _ = rand.Read(random[:])
-	secret := hex.EncodeToString(random[:])
+	secret = hex.EncodeToString(random[:])
 
-	err := s.client.CreateUser(ctx, accountID, secret, auth.RoleUser)
+	err = s.client.CreateUser(ctx, accountID, secret, auth.RoleUser)
 	if err == nil {
-		return secret, nil
+		return secret, true, nil
 	}
 	if !errors.Is(err, auth.ErrUserExists) {
-		return "", adminRPCError(err, "create access account")
+		return "", false, adminRPCError(err, "create access account")
 	}
 
 	account, err := s.client.GetUser(ctx, accountID)
 	if err != nil {
-		return "", adminRPCError(err, "look up access account")
+		return "", false, adminRPCError(err, "look up access account")
 	}
 	if account.Role != auth.RoleUser {
-		return "", status.Error(codes.AlreadyExists, "access account already exists with a different role")
+		return "", false, status.Error(codes.AlreadyExists, "access account already exists with a different role")
 	}
 	if account.Secret == "" {
-		return "", status.Error(codes.Internal, "existing access account has no secret key")
+		return "", false, status.Error(codes.Internal, "existing access account has no secret key")
 	}
-	return account.Secret, nil
+	return account.Secret, false, nil
+}
+
+func canRollbackAccessAccount(err error) bool {
+	// A failed read-back cannot establish that the write had no effect.
+	if errors.Is(err, versitygw.ErrPolicyVerification) {
+		return false
+	}
+	return errors.Is(err, versitygw.ErrPolicyNotPersisted) ||
+		errors.Is(err, versitygw.ErrInvalidPolicy) ||
+		errors.Is(err, versitygw.ErrPolicyTooLarge) ||
+		errors.Is(err, versitygw.ErrNoSuchBucket)
+}
+
+func (s *ProvisionerServer) rollbackAccessAccount(ctx context.Context, accountID string) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+
+	if err := s.client.DeleteUser(cleanupCtx, accountID); err != nil {
+		klog.FromContext(ctx).Error(adminRPCError(err, "delete access account"), "Grant rollback failed", "accountId", accountID)
+	}
 }
 
 func validateBucketRequest(bucket string, protocols []*cosi.ObjectProtocol, parameters map[string]string) error {
@@ -262,7 +330,7 @@ func backendCode(err error) codes.Code {
 		return codes.AlreadyExists
 	case errors.Is(err, versitygw.ErrNoSuchBucket), errors.Is(err, auth.ErrNoSuchUser):
 		return codes.NotFound
-	case errors.Is(err, versitygw.ErrBucketNotEmpty):
+	case errors.Is(err, versitygw.ErrBucketNotEmpty), errors.Is(err, versitygw.ErrPolicyNotPersisted):
 		return codes.FailedPrecondition
 	case errors.Is(err, versitygw.ErrBucketOwnerMismatch):
 		return codes.InvalidArgument

@@ -3,6 +3,9 @@ package driver
 import (
 	"context"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"testing"
 
@@ -11,6 +14,8 @@ import (
 	"github.com/versity/versitygw/auth"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"k8s.io/klog/v2"
+	"k8s.io/klog/v2/ktesting"
 	cosi "sigs.k8s.io/container-object-storage-interface/proto"
 
 	"github.com/isac322/versitygw-cosi-driver/internal/versitygw"
@@ -85,6 +90,47 @@ func TestPolicyStatementForModes(t *testing.T) {
 	}
 }
 
+func TestRollbackAccessAccountAfterCancellation(t *testing.T) {
+	t.Parallel()
+
+	const accountID = "ba-test-account"
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("delete_fails_%t", fail), func(t *testing.T) {
+			t.Parallel()
+
+			const sensitiveBody = "unredacted-admin-response"
+			deleted := make(chan string, 1)
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPatch || r.URL.Path != "/delete-user" {
+					w.WriteHeader(http.StatusMethodNotAllowed)
+					return
+				}
+				deleted <- r.URL.Query().Get("access")
+				if fail {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = io.WriteString(w, `<Error><Code>InvalidRequest</Code><Message>`+sensitiveBody+`</Message></Error>`)
+				}
+			}))
+			t.Cleanup(backend.Close)
+			client := versitygw.NewClient(backend.URL, backend.URL, "test-admin", "test-admin-secret")
+			server := NewProvisionerServer(client, backend.URL, "us-east-1")
+			logs := new(ktesting.BufferTL)
+			logger := ktesting.NewLogger(logs, ktesting.NewConfig(ktesting.Verbosity(10)))
+			ctx, cancel := context.WithCancel(klog.NewContext(t.Context(), logger))
+			cancel()
+
+			server.rollbackAccessAccount(ctx, accountID)
+
+			require.Len(t, deleted, 1, "rollback must reach VersityGW even after cancellation")
+			require.Equal(t, accountID, <-deleted)
+			if fail {
+				require.Contains(t, logs.String(), "Grant rollback failed")
+				require.NotContains(t, logs.String(), sensitiveBody)
+			}
+		})
+	}
+}
+
 func TestBackendErrorMapping(t *testing.T) {
 	t.Parallel()
 
@@ -96,6 +142,7 @@ func TestBackendErrorMapping(t *testing.T) {
 		{"bucket collision", versitygw.ErrBucketAlreadyExists, codes.AlreadyExists},
 		{"missing bucket", versitygw.ErrNoSuchBucket, codes.NotFound},
 		{"non-empty bucket", versitygw.ErrBucketNotEmpty, codes.FailedPrecondition},
+		{"policy not persisted", versitygw.ErrPolicyNotPersisted, codes.FailedPrecondition},
 		{"foreign bucket owner", versitygw.ErrBucketOwnerMismatch, codes.InvalidArgument},
 		{"policy too large", versitygw.ErrPolicyTooLarge, codes.ResourceExhausted},
 		{"invalid policy ARN", &smithy.GenericAPIError{Code: "MalformedPolicy", Message: "Action does not apply to any resource(s) in statement"}, codes.Internal},

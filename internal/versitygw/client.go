@@ -37,6 +37,12 @@ var (
 	ErrBucketOwnerMismatch = errors.New("bucket owner does not match the admin access key")
 	// ErrPolicyTooLarge reports that a bucket policy exceeds the API size limit.
 	ErrPolicyTooLarge = errors.New("bucket policy exceeds the size limit")
+	// ErrInvalidPolicy reports that the stored bucket policy could not be decoded.
+	ErrInvalidPolicy = errors.New("invalid bucket policy")
+	// ErrPolicyNotPersisted reports that read-back did not confirm the requested statement.
+	ErrPolicyNotPersisted = errors.New("bucket policy statement was not persisted")
+	// ErrPolicyVerification reports an inconclusive read-back after a successful policy write.
+	ErrPolicyVerification = errors.New("could not verify bucket policy after writing it")
 )
 
 // Client communicates with versitygw via S3 API and Admin API.
@@ -150,14 +156,17 @@ func (c *Client) DeleteBucket(ctx context.Context, name string) error {
 		return nil
 	}
 	switch s3ErrorCode(err) {
-	case "NoSuchBucket":
+	case "NoSuchBucket", "NotFound":
 		return nil
 	case "BucketNotEmpty":
 		return fmt.Errorf("delete bucket %q: %w: %w", name, ErrBucketNotEmpty, err)
 	case "AccessDenied":
 		return fmt.Errorf("delete bucket %q: %w: %w", name, ErrBucketOwnerMismatch, err)
 	}
-	if s3StatusCode(err) == http.StatusForbidden {
+	switch s3StatusCode(err) {
+	case http.StatusNotFound:
+		return nil
+	case http.StatusForbidden:
 		return fmt.Errorf("delete bucket %q: %w: %w", name, ErrBucketOwnerMismatch, err)
 	}
 	return fmt.Errorf("delete bucket %q: %w", name, err)

@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `DriverGrantBucketAccess` now reads back each changed bucket policy after
+  `PutBucketPolicy` and fails with `FailedPrecondition` when the gateway did not
+  persist the statement (for example `--nometa` or an S3 proxy without a meta
+  bucket). Newly created accounts are rolled back with a detached timeout when
+  no bucket policy was modified yet.
+- Same-account grant and revoke calls are serialized so a rollback on a failed
+  grant cannot delete an account reused by a concurrent retry.
+- `DriverRevokeBucketAccess` now skips rewriting a corrupt/invalid JSON bucket
+  policy instead of failing before deleting the access account.
+- `DeleteBucket` now treats `NotFound` and bare HTTP 404 responses as already
+  deleted, matching `NoSuchBucket`.
+
 ## [0.8.0-rc.1] - 2026-12-15
 
 This release supports COSI `v1alpha2` only. Clusters on COSI `v1alpha1` should
