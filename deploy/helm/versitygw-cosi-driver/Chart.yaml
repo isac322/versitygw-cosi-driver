@@ -2,8 +2,8 @@ apiVersion: v2
 name: versitygw-cosi-driver
 description: Kubernetes COSI driver for VersityGW — declarative S3 bucket provisioning and access management
 type: application
-version: 0.5.4
-appVersion: "0.5.1"
+version: 0.6.0-rc.1
+appVersion: "0.8.0-rc.1"
 keywords:
   - cosi
   - s3
@@ -18,8 +18,13 @@ sources:
 home: https://github.com/isac322/versitygw-cosi-driver
 annotations:
   artifacthub.io/license: MIT
+  artifacthub.io/prerelease: "true"
   artifacthub.io/changes: |
-    - kind: fixed
-      description: Decoupled Helm chart packaging version from appVersion so that chart and driver image versions can be managed and bumped independently.
-    - kind: fixed
-      description: Restricted the Helm BucketAccessClass authenticationType schema to Key because VersityGW does not support COSI IAM authentication, and updated the Kustomize driver image tag from 0.2.0 to 0.5.1.
+    - kind: changed
+      description: "Breaking: supports COSI v1alpha2 only. Requires the upstream v1alpha2 CRDs and controller; COSI v1alpha1 users should stay on chart 0.5.x. No in-place upgrade."
+    - kind: changed
+      description: Driver image 0.8.0-rc.1 and the upstream v1alpha2 staging sidecar built from COSI commit 07d69f3.
+    - kind: added
+      description: BucketAccessClass multiBucketAccess and disallowedBucketAccessModes values.
+    - kind: changed
+      description: BucketClass and BucketAccessClass fields moved under spec; sidecar ClusterRole narrowed to Buckets, BucketAccesses, and Secrets; Deployment uses the Recreate strategy.
