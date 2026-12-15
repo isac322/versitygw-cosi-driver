@@ -90,7 +90,9 @@ Each TC-E ID maps to one directory below `test/chainsaw/tests/` or
 - **TC-E-042** — An access reports a missing claim and provisions after the claim is created.
 - **TC-E-043** — The driver rejects unknown class parameters without creating a backend bucket.
 - **TC-E-044** — Claim deletion waits for a live access. Revoking it removes the
-  Secret and gateway user, then lets the claim and backend bucket be deleted.
+  Secret and gateway user. Once the access is gone, the test adds and removes
+  the access-reference annotation to requeue the claim on COSI `07d69f3`. It
+  then verifies that the claim, Bucket object, and S3 bucket are gone.
 
 ### Recovery (`recovery/tc-e-05*`)
 

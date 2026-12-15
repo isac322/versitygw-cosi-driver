@@ -305,6 +305,23 @@ VersityGW needs IAM enabled. Pass `--iam-dir` when starting VersityGW, or set `i
 **Access denied after granting:**
 Check that the grant is `Provisioned=True` and that its access modes cover the operation. If the grant has not provisioned, check its conditions and the driver's admin credentials.
 
+## Known issues
+
+With COSI controller commit `07d69f3`, deleting a `BucketClaim` while a
+`BucketAccess` still references it can leave the claim `Terminating` after
+the access is gone. Once all referencing `BucketAccess` objects are gone,
+add and remove the controller's access-reference annotation to requeue the
+claim. Set `namespace` and `claim` to the affected claim's namespace and name:
+
+```bash
+kubectl annotate -n "$namespace" "bucketclaim/$claim" \
+  objectstorage.k8s.io/has-bucketaccess-references= --overwrite &&
+kubectl annotate -n "$namespace" "bucketclaim/$claim" \
+  objectstorage.k8s.io/has-bucketaccess-references-
+```
+
+Leave the claim's finalizers in place.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, testing, and PR guidelines.
