@@ -1,14 +1,15 @@
 {{- if .Values.bucketClass.create }}
-apiVersion: objectstorage.k8s.io/v1alpha1
+apiVersion: objectstorage.k8s.io/v1alpha2
 kind: BucketClass
 metadata:
   name: {{ include "versitygw-cosi-driver.bucketClassName" . }}
   labels:
     {{- include "versitygw-cosi-driver.labels" . | nindent 4 }}
-driverName: {{ include "versitygw-cosi-driver.driverName" . }}
-deletionPolicy: {{ .Values.bucketClass.deletionPolicy }}
-{{- with .Values.bucketClass.parameters }}
-parameters:
-  {{- toYaml . | nindent 2 }}
-{{- end }}
+spec:
+  driverName: {{ include "versitygw-cosi-driver.driverName" . | quote }}
+  deletionPolicy: {{ .Values.bucketClass.deletionPolicy }}
+  {{- with .Values.bucketClass.parameters }}
+  parameters:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 {{- end }}

@@ -9,53 +9,47 @@ See the [project README](https://github.com/isac322/versitygw-cosi-driver) for a
 
 ## Prerequisites
 
-- Kubernetes 1.25+ (required by COSI)
-- Helm 3.x
-- [COSI Controller](https://github.com/kubernetes-sigs/container-object-storage-interface) installed in the cluster
+- Kubernetes 1.32+ for the CEL format library
+- Helm 3.x or later
+- The [experimental COSI v1alpha2 CRDs and controller](https://github.com/isac322/versitygw-cosi-driver/blob/app-v0.8.0-rc.1/README.md#1-install-the-cosi-crds-and-controller), pinned to upstream commit `07d69f3`
 - A running [VersityGW](https://github.com/versity/versitygw) instance with IAM and Admin API enabled
 - An admin credentials Secret in the target namespace
 
 ## Installing the Chart
 
-```bash
-# 1. Install the COSI controller (if not already installed)
-kubectl create -k 'https://github.com/kubernetes-sigs/container-object-storage-interface//?ref=v0.2.2'
+This chart supports COSI v1alpha2 only. Do not upgrade a previous API installation in place; see the [migration guide](https://github.com/isac322/versitygw-cosi-driver/blob/app-v0.8.0-rc.1/README.md#migrating-from-v1alpha1).
 
-# 2. Install the chart
-# If VersityGW was installed via Helm (e.g. release name "versitygw"),
-# it already created a credentials Secret:
+Install the pinned CRDs and controller first. If your VersityGW Helm release is named `versitygw`, point the driver at the credentials Secret created by that chart:
+
+```bash
 helm install versitygw-cosi-driver \
   oci://ghcr.io/isac322/charts/versitygw-cosi-driver \
+  --version 0.6.0-rc.1 \
   --set driver.name=versitygw.cosi.dev \
   --set versitygw.credentials.secretName=versitygw-versitygw-credentials
 ```
 
-If running VersityGW outside of Helm, create the Secret manually:
+For a different Secret, set `versitygw.credentials.secretName` to its name. The default is `versitygw-root-credentials`, with keys `rootAccessKeyId` and `rootSecretAccessKey`.
 
-```bash
-kubectl create secret generic versitygw-root-credentials \
-  --from-literal=rootAccessKeyId=YOUR_ACCESS_KEY \
-  --from-literal=rootSecretAccessKey=YOUR_SECRET_KEY
+Run one driver replica per managed VersityGW instance. The Deployment replaces the old Pod before starting a new one so their bucket policy updates cannot overlap.
 
-helm install versitygw-cosi-driver \
-  oci://ghcr.io/isac322/charts/versitygw-cosi-driver \
-  --set driver.name=versitygw.cosi.dev \
-  --set versitygw.credentials.secretName=versitygw-root-credentials
-```
+Sidecar leader election is off by default. If you add `--leader-elect` to `sidecar.extraArgs`, grant its ServiceAccount access to Leases in the release namespace.
 
 ## Bucket Names
 
-For dynamic provisioning, a `BucketClaim`'s `metadata.name` is not used as the S3 bucket name. The COSI controller generates the bucket name and stores it in `BucketClaim.status.bucketName`; this driver receives that generated name and creates the VersityGW bucket with it.
+For dynamic provisioning, the Kubernetes `Bucket` and S3 bucket are both named `bc-<claimUID>`. Look up the Kubernetes object using `BucketClaim.status.boundBucketName` and the S3 name using `Bucket.status.bucketID`.
 
-If you need a fixed existing bucket name, create the bucket in VersityGW first and set `spec.existingBucketName` on the `BucketClaim`.
+To use an existing S3 bucket, set `Bucket.spec.existingBucketID` to its S3 name, and set `BucketClaim.spec.existingBucketName` to the Kubernetes `Bucket` name. The [static import example](https://github.com/isac322/versitygw-cosi-driver/blob/app-v0.8.0-rc.1/README.md#migrating-from-v1alpha1) shows both resources.
 
 ## Uninstalling the Chart
+
+Revoke any grants and clean up claims while the controller and driver are still running. Check each bucket's deletion policy before deleting its claim.
 
 ```bash
 helm uninstall versitygw-cosi-driver
 ```
 
-This does not delete BucketClass, BucketAccessClass, or any provisioned Bucket/BucketAccess resources. Clean those up separately if needed.
+Uninstalling removes the chart-managed classes. It does not remove user-created COSI resources or clean up the corresponding buckets and users in VersityGW.
 
 ## Values
 
@@ -67,9 +61,9 @@ This does not delete BucketClass, BucketAccessClass, or any provisioned Bucket/B
 | `driver.image.pullPolicy` | string | `IfNotPresent` | Image pull policy |
 | `driver.resources` | object | `{}` | Resource requests/limits for driver container |
 | `driver.securityContext` | object | see `values.yaml` | Security context for driver container |
-| `sidecar.image.repository` | string | `registry.k8s.io/sig-storage/objectstorage-sidecar` | COSI sidecar image |
-| `sidecar.image.tag` | string | `v0.2.2` | Sidecar image tag |
-| `sidecar.extraArgs` | list | `[]` | Extra arguments for sidecar (e.g. `["--v=5"]`) |
+| `sidecar.image.repository` | string | `gcr.io/k8s-staging-sig-storage/objectstorage-sidecar` | COSI staging sidecar image |
+| `sidecar.image.tag` | string | `v20261214-controllerv0.2.0-rc1-397-g07d69f3` | Sidecar image tag |
+| `sidecar.extraArgs` | list | `[]` | Extra sidecar arguments (e.g. `["--zap-log-level=debug"]`) |
 | `sidecar.resources` | object | `{}` | Resource requests/limits for sidecar container |
 | `sidecar.securityContext` | object | see `values.yaml` | Security context for sidecar container |
 | `versitygw.serviceName` | string | `versitygw` | VersityGW service name for endpoint derivation |
@@ -91,6 +85,8 @@ This does not delete BucketClass, BucketAccessClass, or any provisioned Bucket/B
 | `bucketAccessClass.create` | bool | `true` | Create a default BucketAccessClass |
 | `bucketAccessClass.name` | string | `""` | BucketAccessClass name (defaults to `versitygw`) |
 | `bucketAccessClass.authenticationType` | string | `Key` | Authentication type. Only `Key` is supported. |
+| `bucketAccessClass.multiBucketAccess` | string | `MultipleBuckets` | Set `SingleBucket` to allow one claim per grant. |
+| `bucketAccessClass.disallowedBucketAccessModes` | object | `{}` | Lists of forbidden modes by category: `objectData`, `objectMetadata`, or `bucketMetadata`. |
 | `podSecurityContext` | object | see `values.yaml` | Pod-level security context |
 | `nodeSelector` | object | `{}` | Node selector |
 | `tolerations` | list | `[]` | Tolerations |

@@ -24,6 +24,11 @@ jobs:
           VERSION=$(yq '.version' deploy/helm/versitygw-cosi-driver/Chart.yaml)
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=chart-v$VERSION" >> "$GITHUB_OUTPUT"
+          PRERELEASE=false
+          if [[ "${VERSION%%+*}" == *-* ]]; then
+            PRERELEASE=true
+          fi
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
 
       - name: Check if tag exists
         id: check
@@ -83,4 +88,5 @@ jobs:
         with:
           tag_name: ${{ steps.chart.outputs.tag }}
           name: ${{ steps.chart.outputs.tag }}
+          prerelease: ${{ steps.chart.outputs.prerelease }}
           generate_release_notes: true
