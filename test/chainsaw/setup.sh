@@ -52,12 +52,11 @@ echo ">>> [5/9] Load driver image into kind"
 kind load docker-image "$DRIVER_IMAGE" --name "$CLUSTER"
 
 echo ">>> [6/9] Load verifier image into kind"
-# Default: pull the prebuilt image from GHCR (release-verifier.yaml workflow
-# publishes it on master changes under test/chainsaw/verifier/**). Falls back
-# to a local build if the pull fails (first run before the image exists, or
-# an offline developer environment). Override with VERIFIER_SRC=build to
-# force a rebuild regardless.
-VERIFIER_SRC="${VERIFIER_SRC:-ghcr.io/isac322/versitygw-cosi-driver/verifier:latest}"
+# Default: build the verifier from this checkout. The GHCR `verifier:latest`
+# image is published from master, which now targets COSI v1alpha2 and reads a
+# different Secret layout, so release branches must not pull it. Set
+# VERIFIER_SRC to an image reference to pull a prebuilt verifier instead.
+VERIFIER_SRC="${VERIFIER_SRC:-build}"
 if [ "$VERIFIER_SRC" = "build" ] || ! docker pull "$VERIFIER_SRC" 2>/dev/null; then
   [ "$VERIFIER_SRC" = "build" ] \
     || echo ">>> pull '$VERIFIER_SRC' failed, building locally"
