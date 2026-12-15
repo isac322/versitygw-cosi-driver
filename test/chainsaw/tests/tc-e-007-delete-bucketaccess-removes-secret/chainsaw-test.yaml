@@ -59,9 +59,14 @@ spec:
               status:
                 (conditions[?type == 'Provisioned']):
                   - status: "True"
+        - script:
+            content: kubectl get bucketaccess access -n "$NAMESPACE" -o json
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
             outputs:
               - name: accountID
-                value: (status.accountID)
+                value: (json_parse($stdout).status.accountID)
         - create:
             resource:
               apiVersion: batch/v1

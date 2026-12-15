@@ -77,9 +77,14 @@ spec:
                 readyToUse: true
                 protocols: [S3]
                 (boundBucketName != null && boundBucketName != ''): true
+        - script:
+            content: kubectl get bucketclaim claim -n "$NAMESPACE" -o json
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
             outputs:
               - name: bucketName
-                value: (status.boundBucketName)
+                value: (json_parse($stdout).status.boundBucketName)
         - assert:
             resource:
               apiVersion: objectstorage.k8s.io/v1alpha2
@@ -94,9 +99,14 @@ spec:
                 bucketID: ($bucketName)
                 readyToUse: true
                 protocols: [S3]
+        - script:
+            content: kubectl get bucket "$BUCKET_NAME" -o json
+            env:
+              - name: BUCKET_NAME
+                value: ($bucketName)
             outputs:
               - name: bucketID
-                value: (status.bucketID)
+                value: (json_parse($stdout).status.bucketID)
         - assert:
             resource:
               apiVersion: objectstorage.k8s.io/v1alpha2
@@ -106,9 +116,14 @@ spec:
               status:
                 (conditions[?type == 'Provisioned']):
                   - status: "True"
+        - script:
+            content: kubectl get bucketaccess access -n "$NAMESPACE" -o json
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
             outputs:
               - name: accountID
-                value: (status.accountID)
+                value: (json_parse($stdout).status.accountID)
         - script:
             content: kubectl delete bucketclaim claim -n "$NAMESPACE" --wait=false
             env:

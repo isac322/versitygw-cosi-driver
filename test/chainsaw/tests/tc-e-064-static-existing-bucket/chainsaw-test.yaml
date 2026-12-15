@@ -85,9 +85,14 @@ spec:
                 readyToUse: true
                 protocols: [S3]
                 boundBucketName: ($namespace)
+        - script:
+            content: kubectl get bucketclaim claim -n "$NAMESPACE" -o json
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
             outputs:
               - name: claimUID
-                value: (metadata.uid)
+                value: (json_parse($stdout).metadata.uid)
         - assert:
             resource:
               apiVersion: objectstorage.k8s.io/v1alpha2

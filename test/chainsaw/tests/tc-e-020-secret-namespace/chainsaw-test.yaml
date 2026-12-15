@@ -53,9 +53,14 @@ spec:
               status:
                 (conditions[?type == 'Provisioned']):
                   - status: "True"
+        - script:
+            content: kubectl get bucketaccess access -n "$NAMESPACE" -o json
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
             outputs:
               - name: accessUID
-                value: (metadata.uid)
+                value: (json_parse($stdout).metadata.uid)
         - script:
             content: |
               kubectl get secret creds -n "$NAMESPACE" -o json |

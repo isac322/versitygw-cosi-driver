@@ -28,11 +28,16 @@ spec:
                 readyToUse: true
                 protocols: [S3]
                 (boundBucketName != null && boundBucketName != ''): true
+        - script:
+            content: kubectl get bucketclaim claim -n "$NAMESPACE" -o json
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
             outputs:
               - name: bucketName
-                value: (status.boundBucketName)
+                value: (json_parse($stdout).status.boundBucketName)
               - name: claimUID
-                value: (metadata.uid)
+                value: (json_parse($stdout).metadata.uid)
         - assert:
             resource:
               apiVersion: objectstorage.k8s.io/v1alpha2
