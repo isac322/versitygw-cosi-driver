@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Bumped `github.com/versity/versitygw` from v1.11.0 to v1.12.0. The `auth`
+  package exports and Admin API routes this driver uses are unchanged.
+- Pinned the integration tests and the Chainsaw bootstrap image to VersityGW
+  v1.12.0. `versity/versitygw:v1.12.0` is now published on Docker Hub, so both
+  suites run the same version.
+- Refreshed module dependency selections and sums for the VersityGW v1.12.0
+  dependency graph.
+
 ## [0.7.0] - 2026-11-07
 ### Changed
 

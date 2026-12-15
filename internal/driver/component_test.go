@@ -863,7 +863,10 @@ func TestDriverRevokeBucketAccess(t *testing.T) {
 						Resource:  []string{"arn:aws:s3:::" + bucket, "arn:aws:s3:::" + bucket + "/*"},
 					}},
 				}
-				data, _ := json.Marshal(policy)
+				data, err := json.Marshal(policy)
+				if err != nil {
+					return http.StatusInternalServerError, err.Error()
+				}
 				return http.StatusOK, string(data)
 			},
 		}, &mockAdminHandler{})
@@ -947,7 +950,10 @@ func TestDriverRevokeBucketAccess(t *testing.T) {
 						Resource:  []string{"arn:aws:s3:::" + "test-bucket", "arn:aws:s3:::" + "test-bucket" + "/*"},
 					}},
 				}
-				data, _ := json.Marshal(policy)
+				data, err := json.Marshal(policy)
+				if err != nil {
+					return http.StatusInternalServerError, err.Error()
+				}
 				return http.StatusOK, string(data)
 			},
 		}, &mockAdminHandler{
@@ -994,7 +1000,10 @@ func TestDriverRevokeBucketAccess(t *testing.T) {
 						Resource:  []string{"arn:aws:s3:::" + bucket, "arn:aws:s3:::" + bucket + "/*"},
 					}},
 				}
-				data, _ := json.Marshal(policy)
+				data, err := json.Marshal(policy)
+				if err != nil {
+					return http.StatusInternalServerError, err.Error()
+				}
 				return http.StatusOK, string(data)
 			},
 			onPutBucketPolicy: func(_, policy string) (int, string) {
@@ -1028,7 +1037,10 @@ func TestDriverRevokeBucketAccess(t *testing.T) {
 						Resource:  []string{"arn:aws:s3:::" + bucket, "arn:aws:s3:::" + bucket + "/*"},
 					}},
 				}
-				data, _ := json.Marshal(policy)
+				data, err := json.Marshal(policy)
+				if err != nil {
+					return http.StatusInternalServerError, err.Error()
+				}
 				return http.StatusOK, string(data)
 			},
 			onDeleteBucketPolicy: func(_ string) (int, string) {

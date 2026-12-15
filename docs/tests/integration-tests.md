@@ -442,17 +442,16 @@ These tests validate the complete access granting mechanism: user creation, buck
 
 #### TC-I-070: Current integration version
 
-- **Given**: The integration suite installs and uses VersityGW v1.11.0
+- **Given**: The integration suite installs and uses VersityGW v1.12.0
 - **When**: The entire integration test suite runs
-- **Then**: The suite exercises the driver against VersityGW v1.11.0
+- **Then**: The suite exercises the driver against VersityGW v1.12.0
 
 **Current configuration:** `integration/testmain_test.go` installs
-`github.com/versity/versitygw/cmd/versitygw@v1.11.0` into a per-run temporary
+`github.com/versity/versitygw/cmd/versitygw@v1.12.0` into a per-run temporary
 `GOBIN` directory and prepends that directory to `PATH`. The integration suite
-therefore uses the v1.11.0 binary rather than an image selected through
-`latest`. This is separate from the Chainsaw bootstrap, which remains
-`versity/versitygw:v1.8.0` because VersityGW v1.11.0 is not published on Docker
-Hub or GHCR.
+therefore uses the v1.12.0 binary rather than an image selected through
+`latest`. The Chainsaw bootstrap pins the matching
+`versity/versitygw:v1.12.0` image.
 
 **Future work:** A multi-version CI matrix is not currently configured. If
 multi-version coverage is added later, each tested VersityGW version should be
