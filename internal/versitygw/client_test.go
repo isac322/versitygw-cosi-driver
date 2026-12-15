@@ -240,6 +240,7 @@ func TestSetAccessStatementVerifiesPersistence(t *testing.T) {
 		bucket    = "test-bucket"
 		principal = "ba-alice"
 		statement = `{"Sid":"cosibaalice","Effect":"Allow","Principal":{"AWS":["ba-alice"]},"Action":["s3:ListBucket"],"Resource":["arn:aws:s3:::test-bucket"]}`
+		foreign   = `{"Sid":"operator","Effect":"Allow","Principal":{"AWS":["ba-other"]},"Action":["s3:ListBucket"],"Resource":["arn:aws:s3:::test-bucket"]}`
 		exact     = `{"Statement":[` + statement + `]}`
 	)
 	tests := []struct {
@@ -256,6 +257,10 @@ func TestSetAccessStatementVerifiesPersistence(t *testing.T) {
 		{name: "exact_replay", replay: true},
 		{name: "no_policy", status: http.StatusNotFound, code: "NoSuchBucketPolicy", notPersisted: true},
 		{name: "missing_statement", readBack: `{"Statement":[]}`, notPersisted: true},
+		{name: "foreign_principal_only", readBack: `{"Statement":[` + foreign + `]}`, notPersisted: true},
+		{name: "missing_sid", readBack: `{"Statement":[` + foreign + `,` + strings.Replace(statement, `"Sid":"cosibaalice",`, "", 1) + `]}`, notPersisted: true, unverified: true},
+		{name: "altered_sid", readBack: `{"Statement":[{"Sid":"changed","Effect":"Allow","principal":{"aws":"ba-alice"},"Action":["s3:ListBucket"],"Resource":["arn:aws:s3:::test-bucket"]}]}`, notPersisted: true, unverified: true},
+		{name: "malformed_principal", readBack: `{"Statement":[{"Principal":{"AWS":42}}]}`, unverified: true},
 		{name: "changed_statement", readBack: strings.Replace(exact, "s3:ListBucket", "s3:GetBucketLocation", 1), notPersisted: true, unverified: true},
 		{name: "added_condition", readBack: strings.Replace(exact, `"Effect":"Allow"`, `"Effect":"Allow","Condition":{"StringEquals":{"s3:prefix":"example"}}`, 1), notPersisted: true, unverified: true},
 		{name: "duplicate_statement", readBack: `{"Statement":[` + statement + `,` + statement + `]}`, notPersisted: true, unverified: true},

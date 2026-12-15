@@ -316,7 +316,11 @@ func TestGrantAndRevokeInvalidPolicy(t *testing.T) {
 func TestGrantRetainsAccountWhenPolicyMayHavePersisted(t *testing.T) {
 	t.Parallel()
 
-	const altered = `{"Sid":"cosibatestaccount","Effect":"Deny","Principal":{"AWS":["ba-test-account"]},"Action":["s3:GetObject"],"Resource":["arn:aws:s3:::failing-bucket/*"]}`
+	const (
+		grantFields = `"Principal":{"AWS":["ba-test-account"]},"Action":["s3:GetObject"],"Resource":["arn:aws:s3:::failing-bucket/*"]}`
+		withoutSID  = `{"Effect":"Allow",` + grantFields
+		altered     = `{"Sid":"cosibatestaccount","Effect":"Deny",` + grantFields
+	)
 	tests := []struct {
 		name           string
 		readBackPolicy string
@@ -326,6 +330,7 @@ func TestGrantRetainsAccountWhenPolicyMayHavePersisted(t *testing.T) {
 		{name: "earlier_bucket_persisted", persistEarlier: true, wantCode: codes.FailedPrecondition},
 		{name: "invalid_read_back_policy", readBackPolicy: `{"Statement":`, wantCode: codes.Internal},
 		{name: "invalid_read_back_statement", readBackPolicy: `{"Statement":["bad"]}`, wantCode: codes.Internal},
+		{name: "missing_read_back_sid", readBackPolicy: `{"Statement":[` + withoutSID + `]}`, wantCode: codes.FailedPrecondition},
 		{name: "altered_read_back_statement", readBackPolicy: `{"Statement":[` + altered + `]}`, wantCode: codes.FailedPrecondition},
 		{name: "duplicate_read_back_statement", readBackPolicy: `{"Statement":[` + altered + `,` + altered + `]}`, wantCode: codes.FailedPrecondition},
 	}
@@ -362,6 +367,8 @@ func TestGrantRetainsAccountWhenPolicyMayHavePersisted(t *testing.T) {
 			require.Equal(t, req.GetAccountId(), account.Access)
 			if tt.persistEarlier {
 				require.NotNil(t, stored.Load(), "grant must retain the first bucket's persisted policy")
+			} else {
+				require.ErrorContains(t, err, versitygw.ErrPolicyVerification.Error())
 			}
 		})
 	}

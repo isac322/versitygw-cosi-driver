@@ -13,6 +13,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	smithy "github.com/aws/smithy-go"
+	"github.com/versity/versitygw/auth"
 )
 
 // VersityGW uses MalformedPolicy for both size and validation errors.
@@ -85,7 +86,7 @@ type accessStatement struct {
 func (c *Client) SetAccessStatement(ctx context.Context, bucket, principal string, actions, resources []string) error {
 	sid := StatementSID(principal)
 	if len(actions) == 0 {
-		return c.updateAccessStatement(ctx, bucket, sid, nil, false)
+		return c.updateAccessStatement(ctx, bucket, principal, sid, nil, false)
 	}
 	if resources == nil {
 		resources = []string{}
@@ -96,16 +97,16 @@ func (c *Client) SetAccessStatement(ctx context.Context, bucket, principal strin
 	if err != nil {
 		return fmt.Errorf("encode access statement for bucket %q: %w", bucket, err)
 	}
-	return c.updateAccessStatement(ctx, bucket, sid, encoded, false)
+	return c.updateAccessStatement(ctx, bucket, principal, sid, encoded, false)
 }
 
 // RemoveAccessStatement removes only the principal's driver-owned statement.
 // It leaves malformed policies untouched so account revocation can proceed.
 func (c *Client) RemoveAccessStatement(ctx context.Context, bucket, principal string) error {
-	return c.updateAccessStatement(ctx, bucket, StatementSID(principal), nil, true)
+	return c.updateAccessStatement(ctx, bucket, principal, StatementSID(principal), nil, true)
 }
 
-func (c *Client) updateAccessStatement(ctx context.Context, bucket, sid string, replacement json.RawMessage, suppressInvalidPolicy bool) error {
+func (c *Client) updateAccessStatement(ctx context.Context, bucket, principal, sid string, replacement json.RawMessage, suppressInvalidPolicy bool) error {
 	key := bucketPolicyKey{endpoint: c.s3Endpoint, bucket: bucket}
 	lock := lockBucketPolicy(key)
 	defer unlockBucketPolicy(key, lock)
@@ -145,16 +146,23 @@ func (c *Client) updateAccessStatement(ctx context.Context, bucket, sid string, 
 		return fmt.Errorf("%w: %w", ErrPolicyVerification, err)
 	}
 	matched, count, err := persisted.matchingStatements(sid)
-	switch {
-	case err != nil:
+	if err != nil {
 		return fmt.Errorf("verify policy for bucket %q: %w: %w", bucket, ErrPolicyVerification, err)
-	case count == 0:
-		return fmt.Errorf("verify policy for bucket %q: %w", bucket, ErrPolicyNotPersisted)
-	case count == 1 && equalPolicyStatements(matched, replacement):
-		return nil
-	default:
-		return fmt.Errorf("verify policy for bucket %q: %w: %w", bucket, ErrPolicyNotPersisted, ErrPolicyVerification)
 	}
+	if count == 1 && equalPolicyStatements(matched, replacement) {
+		return nil
+	}
+	if count == 0 {
+		// A gateway can drop the SID without dropping the account reference.
+		referenced, err := persisted.referencesPrincipal(principal)
+		if err != nil {
+			return fmt.Errorf("verify policy for bucket %q: %w: %w", bucket, ErrPolicyVerification, err)
+		}
+		if !referenced {
+			return fmt.Errorf("verify policy for bucket %q: %w", bucket, ErrPolicyNotPersisted)
+		}
+	}
+	return fmt.Errorf("verify policy for bucket %q: %w: %w", bucket, ErrPolicyNotPersisted, ErrPolicyVerification)
 }
 
 func (c *Client) getBucketPolicy(ctx context.Context, bucket string) (policyDocument, error) {
@@ -273,6 +281,21 @@ func (p *policyDocument) matchingStatements(sid string) (matched json.RawMessage
 		}
 	}
 	return matched, count, nil
+}
+
+func (p *policyDocument) referencesPrincipal(principal string) (bool, error) {
+	for _, statement := range p.statements {
+		var fields struct {
+			Principal auth.Principals
+		}
+		if err := json.Unmarshal(statement, &fields); err != nil {
+			return false, fmt.Errorf("decode policy statement principal: %w: %w", ErrInvalidPolicy, err)
+		}
+		if _, found := fields.Principal[principal]; found {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func decodeStatementSID(statement json.RawMessage) (string, error) {
