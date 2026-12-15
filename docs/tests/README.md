@@ -67,7 +67,7 @@ This project implements **COSI v1alpha1** (`sigs.k8s.io/container-object-storage
 
 | Feature                          | Reason                        | Expected Error       | Tested At     |
 |----------------------------------|-------------------------------|----------------------|---------------|
-| `AuthenticationType.IAM`        | VersityGW has no STS          | `INVALID_ARGUMENT`   | Unit, Component, Integration, E2E |
+| `AuthenticationType.IAM`        | Not implemented by the driver | `INVALID_ARGUMENT`   | Unit, Component, Integration, E2E |
 | Azure/GCS protocol               | VersityGW is S3-only          | N/A (driver never called) | Component (defensive) |
 | `AuthenticationType` unknown (0) | Invalid enum value            | `INVALID_ARGUMENT`   | Unit, Component |
 

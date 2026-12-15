@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,16 +28,18 @@ import (
 
 // s3Call records an S3 API call for verification.
 type s3Call struct {
-	Method string
-	Bucket string
-	Query  string
-	Body   string
+	Method              string
+	Bucket              string
+	Query               string
+	Body                string
+	ExpectedBucketOwner string
 }
 
 // mockS3Handler routes AWS SDK S3 requests to configurable callbacks.
 type mockS3Handler struct {
-	mu    sync.Mutex
-	calls []s3Call
+	mu       sync.Mutex
+	calls    []s3Call
+	policies map[string]string
 
 	// Callbacks: return (statusCode, responseBody). Nil means 200 OK with empty body.
 	onCreateBucket       func(bucket string) (int, string)
@@ -56,10 +59,11 @@ func (h *mockS3Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	h.mu.Lock()
 	h.calls = append(h.calls, s3Call{
-		Method: r.Method,
-		Bucket: bucket,
-		Query:  r.URL.RawQuery,
-		Body:   string(body),
+		Method:              r.Method,
+		Bucket:              bucket,
+		Query:               r.URL.RawQuery,
+		Body:                string(body),
+		ExpectedBucketOwner: r.Header.Get("X-Amz-Expected-Bucket-Owner"),
 	})
 	h.mu.Unlock()
 
@@ -85,20 +89,36 @@ func (h *mockS3Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if h.onGetBucketPolicy != nil {
 			code, resp = h.onGetBucketPolicy(bucket)
 		} else {
-			code = http.StatusNotFound
-			resp = s3Error("NoSuchBucketPolicy", "no policy")
+			h.mu.Lock()
+			resp = h.policies[bucket]
+			h.mu.Unlock()
+			if resp == "" {
+				code = http.StatusNotFound
+				resp = s3Error("NoSuchBucketPolicy", "no policy")
+			} else {
+				code = http.StatusOK
+			}
 		}
 	case r.Method == http.MethodPut && hasPolicy:
 		if h.onPutBucketPolicy != nil {
 			code, resp = h.onPutBucketPolicy(bucket, string(body))
 		} else {
-			code = http.StatusOK
+			code = http.StatusNoContent
+			h.mu.Lock()
+			if h.policies == nil {
+				h.policies = make(map[string]string)
+			}
+			h.policies[bucket] = string(body)
+			h.mu.Unlock()
 		}
 	case r.Method == http.MethodDelete && hasPolicy:
 		if h.onDeleteBucketPolicy != nil {
 			code, resp = h.onDeleteBucketPolicy(bucket)
 		} else {
 			code = http.StatusNoContent
+			h.mu.Lock()
+			delete(h.policies, bucket)
+			h.mu.Unlock()
 		}
 	default:
 		w.WriteHeader(http.StatusNotImplemented)
@@ -115,6 +135,15 @@ func (h *mockS3Handler) getCalls() []s3Call {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return append([]s3Call{}, h.calls...)
+}
+
+func (h *mockS3Handler) getMethods() []string {
+	calls := h.getCalls()
+	methods := make([]string, len(calls))
+	for i, call := range calls {
+		methods[i] = call.Method
+	}
+	return methods
 }
 
 // s3Error returns an S3-style XML error response body.
@@ -193,6 +222,19 @@ func (h *mockAdminHandler) getCalls() []adminCall {
 	return append([]adminCall{}, h.calls...)
 }
 
+func conflictingAdminUser(account *auth.Account) *mockAdminHandler {
+	return &mockAdminHandler{
+		onCreateUser: func(_ string) (int, string) { return http.StatusConflict, "" },
+		onListUsers: func() (int, string) {
+			body, err := xml.Marshal(auth.ListUserAccountsResult{Accounts: []auth.Account{*account}})
+			if err != nil {
+				return http.StatusInternalServerError, ""
+			}
+			return http.StatusOK, string(body)
+		},
+	}
+}
+
 // --- Test Setup ---
 
 type testEnv struct {
@@ -264,7 +306,6 @@ func TestDriverCreateBucket(t *testing.T) {
 
 	t.Run("TC-C-011_idempotent_same_name", func(t *testing.T) {
 		t.Parallel()
-		// Client.CreateBucket already handles BucketAlreadyOwnedByYou/BucketAlreadyExists as success
 		env := setupComponentTest(t, &mockS3Handler{
 			onCreateBucket: func(_ string) (int, string) {
 				return http.StatusConflict, s3Error("BucketAlreadyOwnedByYou", "already owned")
@@ -281,24 +322,18 @@ func TestDriverCreateBucket(t *testing.T) {
 
 	t.Run("TC-C-012_conflict_different_owner", func(t *testing.T) {
 		t.Parallel()
-		// BucketAlreadyExists from a different owner is treated as AlreadyExists by Client.CreateBucket.
-		// Actually, looking at the code, Client.CreateBucket treats BOTH BucketAlreadyOwnedByYou and
-		// BucketAlreadyExists as success (returns nil). So the provisioner won't see AlreadyExists.
-		// This means the driver CANNOT distinguish between idempotent success and conflict,
-		// which is a known limitation. For now, test the actual behavior.
 		env := setupComponentTest(t, &mockS3Handler{
 			onCreateBucket: func(_ string) (int, string) {
 				return http.StatusConflict, s3Error("BucketAlreadyExists", "owned by another")
 			},
 		}, &mockAdminHandler{})
 
-		resp, err := env.srv.DriverCreateBucket(context.Background(), &cosi.DriverCreateBucketRequest{
+		resp, err := env.srv.DriverCreateBucket(t.Context(), &cosi.DriverCreateBucketRequest{
 			Name: "conflict-bucket",
 		})
 
-		// Current behavior: treated as success (Client absorbs the error)
-		require.NoError(t, err)
-		require.Equal(t, "conflict-bucket", resp.BucketId)
+		requireGRPCCode(t, err, codes.AlreadyExists)
+		require.Nil(t, resp)
 	})
 
 	t.Run("TC-C-013_missing_name", func(t *testing.T) {
@@ -395,6 +430,23 @@ func TestDriverDeleteBucket(t *testing.T) {
 		calls := env.s3Mock.getCalls()
 		require.NotEmpty(t, calls)
 		require.Equal(t, http.MethodDelete, calls[0].Method)
+		require.Equal(t, "admin", calls[0].ExpectedBucketOwner)
+	})
+
+	t.Run("foreign_owner_returns_failed_precondition", func(t *testing.T) {
+		t.Parallel()
+		env := setupComponentTest(t, &mockS3Handler{
+			onDeleteBucket: func(_ string) (int, string) {
+				return http.StatusForbidden, s3Error("AccessDenied", "bucket owner does not match")
+			},
+		}, &mockAdminHandler{})
+
+		resp, err := env.srv.DriverDeleteBucket(t.Context(), &cosi.DriverDeleteBucketRequest{
+			BucketId: "foreign-bucket",
+		})
+
+		requireGRPCCode(t, err, codes.FailedPrecondition)
+		require.Nil(t, resp)
 	})
 
 	t.Run("TC-C-021_idempotent_already_deleted", func(t *testing.T) {
@@ -461,77 +513,58 @@ func TestDriverDeleteBucket(t *testing.T) {
 func TestDriverGrantBucketAccess(t *testing.T) {
 	t.Parallel()
 
-	t.Run("TC-C-030_successful_grant", func(t *testing.T) {
+	t.Run("TC-C-030_successful_grant_uses_requested_account_id", func(t *testing.T) {
 		t.Parallel()
-		env := setupComponentTest(t, &mockS3Handler{
-			onGetBucketPolicy: func(_ string) (int, string) {
-				return http.StatusNotFound, s3Error("NoSuchBucketPolicy", "no policy")
-			},
-		}, &mockAdminHandler{
-			onCreateUser: func(_ string) (int, string) {
-				return http.StatusCreated, ""
-			},
-		})
+		env := setupComponentTest(t, &mockS3Handler{}, &mockAdminHandler{})
 
-		resp, err := env.srv.DriverGrantBucketAccess(context.Background(), &cosi.DriverGrantBucketAccessRequest{
+		const accountID = "ba-123e4567-e89b-12d3-a456-426614174000"
+		resp, err := env.srv.DriverGrantBucketAccess(t.Context(), &cosi.DriverGrantBucketAccessRequest{
 			BucketId:           "test-bucket",
-			Name:               "user1",
+			Name:               accountID,
 			AuthenticationType: cosi.AuthenticationType_Key,
 		})
 
 		require.NoError(t, err)
-		require.NotEmpty(t, resp.AccountId)
+		require.Equal(t, accountID, resp.AccountId)
 		require.Contains(t, resp.Credentials, "s3")
 		secrets := resp.Credentials["s3"].Secrets
-		require.NotEmpty(t, secrets["accessKeyID"])
-		require.NotEmpty(t, secrets["accessSecretKey"])
+		require.Equal(t, accountID, secrets["accessKeyID"])
 		require.Equal(t, "http://s3.example.com", secrets["endpoint"])
 		require.Equal(t, "us-east-1", secrets["region"])
+
+		calls := env.adminMock.getCalls()
+		require.Len(t, calls, 1)
+		require.Equal(t, "/create-user", calls[0].Path)
+		var stored auth.Account
+		require.NoError(t, xml.Unmarshal([]byte(calls[0].Body), &stored))
+		require.Equal(t, accountID, stored.Access)
+		require.NotEmpty(t, stored.Secret)
+		require.Equal(t, stored.Secret, secrets["accessSecretKey"])
 	})
 
 	t.Run("TC-C-031_admin_called_with_user_role", func(t *testing.T) {
 		t.Parallel()
-		env := setupComponentTest(t, &mockS3Handler{
-			onGetBucketPolicy: func(_ string) (int, string) {
-				return http.StatusNotFound, s3Error("NoSuchBucketPolicy", "no policy")
-			},
-		}, &mockAdminHandler{
-			onCreateUser: func(body string) (int, string) {
-				var account auth.Account
-				if err := xml.Unmarshal([]byte(body), &account); err == nil {
-					require.Equal(t, auth.RoleUser, account.Role)
-				}
-				return http.StatusCreated, ""
-			},
-		})
+		env := setupComponentTest(t, &mockS3Handler{}, &mockAdminHandler{})
 
-		_, err := env.srv.DriverGrantBucketAccess(context.Background(), &cosi.DriverGrantBucketAccessRequest{
+		_, err := env.srv.DriverGrantBucketAccess(t.Context(), &cosi.DriverGrantBucketAccessRequest{
 			BucketId:           "test-bucket",
 			Name:               "user1",
 			AuthenticationType: cosi.AuthenticationType_Key,
 		})
 
 		require.NoError(t, err)
+		calls := env.adminMock.getCalls()
+		require.Len(t, calls, 1)
+		var account auth.Account
+		require.NoError(t, xml.Unmarshal([]byte(calls[0].Body), &account))
+		require.Equal(t, auth.RoleUser, account.Role)
 	})
 
 	t.Run("TC-C-032_policy_uses_access_key_as_principal", func(t *testing.T) {
 		t.Parallel()
-		var capturedPolicy string
-		env := setupComponentTest(t, &mockS3Handler{
-			onGetBucketPolicy: func(_ string) (int, string) {
-				return http.StatusNotFound, s3Error("NoSuchBucketPolicy", "no policy")
-			},
-			onPutBucketPolicy: func(_, policy string) (int, string) {
-				capturedPolicy = policy
-				return http.StatusOK, ""
-			},
-		}, &mockAdminHandler{
-			onCreateUser: func(_ string) (int, string) {
-				return http.StatusCreated, ""
-			},
-		})
+		env := setupComponentTest(t, &mockS3Handler{}, &mockAdminHandler{})
 
-		resp, err := env.srv.DriverGrantBucketAccess(context.Background(), &cosi.DriverGrantBucketAccessRequest{
+		resp, err := env.srv.DriverGrantBucketAccess(t.Context(), &cosi.DriverGrantBucketAccessRequest{
 			BucketId:           "test-bucket",
 			Name:               "user1",
 			AuthenticationType: cosi.AuthenticationType_Key,
@@ -539,25 +572,17 @@ func TestDriverGrantBucketAccess(t *testing.T) {
 
 		require.NoError(t, err)
 
-		// Verify the policy uses the access key ID (account name) as principal, not an ARN
-		require.NotEmpty(t, capturedPolicy)
-		var policy map[string]any
-		require.NoError(t, json.Unmarshal([]byte(capturedPolicy), &policy))
-		require.Contains(t, capturedPolicy, resp.AccountId)
-		require.NotContains(t, capturedPolicy, "arn:aws:iam")
+		calls := env.s3Mock.getCalls()
+		require.Equal(t, []string{http.MethodGet, http.MethodPut, http.MethodGet}, env.s3Mock.getMethods())
+		var policy versitygw.BucketPolicy
+		require.NoError(t, json.Unmarshal([]byte(calls[1].Body), &policy))
+		require.Len(t, policy.Statement, 1)
+		require.Equal(t, []string{resp.AccountId}, policy.Statement[0].Principal["AWS"])
 	})
 
 	t.Run("TC-C-033_credentials_structure", func(t *testing.T) {
 		t.Parallel()
-		env := setupComponentTest(t, &mockS3Handler{
-			onGetBucketPolicy: func(_ string) (int, string) {
-				return http.StatusNotFound, s3Error("NoSuchBucketPolicy", "no policy")
-			},
-		}, &mockAdminHandler{
-			onCreateUser: func(_ string) (int, string) {
-				return http.StatusCreated, ""
-			},
-		})
+		env := setupComponentTest(t, &mockS3Handler{}, &mockAdminHandler{})
 
 		resp, err := env.srv.DriverGrantBucketAccess(context.Background(), &cosi.DriverGrantBucketAccessRequest{
 			BucketId:           "test-bucket",
@@ -576,64 +601,63 @@ func TestDriverGrantBucketAccess(t *testing.T) {
 		require.Contains(t, secrets, "region")
 	})
 
-	t.Run("TC-C-034_idempotent_grant_same_request", func(t *testing.T) {
+	t.Run("TC-C-034_grant_reuses_the_stored_secret", func(t *testing.T) {
 		t.Parallel()
-		// When CreateUser returns "user already exists" (HTTP 409 -> auth.ErrUserExists),
-		// the provisioner treats it as idempotent success and proceeds with policy setup.
-		env := setupComponentTest(t, &mockS3Handler{
-			onGetBucketPolicy: func(_ string) (int, string) {
-				return http.StatusNotFound, s3Error("NoSuchBucketPolicy", "no policy")
-			},
-		}, &mockAdminHandler{
-			onCreateUser: func(_ string) (int, string) {
-				// User already exists (conflict)
-				return http.StatusConflict, ""
-			},
-		})
+		const (
+			accountID    = "existing-user"
+			storedSecret = "previously-stored"
+		)
+		env := setupComponentTest(t, &mockS3Handler{}, conflictingAdminUser(&auth.Account{
+			Access: accountID,
+			Secret: storedSecret,
+			Role:   auth.RoleUser,
+		}))
 
-		resp, err := env.srv.DriverGrantBucketAccess(context.Background(), &cosi.DriverGrantBucketAccessRequest{
+		req := &cosi.DriverGrantBucketAccessRequest{
 			BucketId:           "test-bucket",
-			Name:               "existing-user",
+			Name:               accountID,
 			AuthenticationType: cosi.AuthenticationType_Key,
-		})
-
-		require.NoError(t, err)
-		require.NotEmpty(t, resp.AccountId)
-		require.Contains(t, resp.Credentials, "s3")
-		secrets := resp.Credentials["s3"].Secrets
-		require.NotEmpty(t, secrets["accessKeyID"])
-		require.NotEmpty(t, secrets["accessSecretKey"])
+		}
+		for range 2 {
+			resp, err := env.srv.DriverGrantBucketAccess(t.Context(), req)
+			require.NoError(t, err)
+			require.Equal(t, accountID, resp.AccountId)
+			require.Equal(t, accountID, resp.Credentials["s3"].Secrets["accessKeyID"])
+			require.Equal(t, storedSecret, resp.Credentials["s3"].Secrets["accessSecretKey"])
+		}
+		require.Equal(t, []string{http.MethodGet, http.MethodPut, http.MethodGet, http.MethodGet}, env.s3Mock.getMethods())
 	})
 
-	t.Run("TC-C-035_conflict_same_name_different_params", func(t *testing.T) {
+	t.Run("TC-C-035_conflict_with_ineligible_user", func(t *testing.T) {
 		t.Parallel()
-		// The driver generates a unique UUID-based account name per grant request,
-		// so "same name" conflicts at the COSI level map to CreateUser returning
-		// auth.ErrUserExists. The driver treats ErrUserExists as idempotent success
-		// (not AlreadyExists). This documents that the driver does NOT return
-		// AlreadyExists for GrantBucketAccess name conflicts -- it proceeds with
-		// the grant regardless, because the account name is always unique.
-		env := setupComponentTest(t, &mockS3Handler{
-			onGetBucketPolicy: func(_ string) (int, string) {
-				return http.StatusNotFound, s3Error("NoSuchBucketPolicy", "no policy")
-			},
-		}, &mockAdminHandler{
-			onCreateUser: func(_ string) (int, string) {
-				return http.StatusConflict, ""
-			},
-		})
+		const accountID = "existing-user"
+		tests := []struct {
+			name    string
+			account auth.Account
+		}{
+			{name: "admin_role", account: auth.Account{Access: accountID, Secret: "stored", Role: "admin"}},
+			{name: "not_listed", account: auth.Account{Access: "different-user", Secret: "stored", Role: auth.RoleUser}},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				env := setupComponentTest(t, &mockS3Handler{}, conflictingAdminUser(&tc.account))
 
-		resp, err := env.srv.DriverGrantBucketAccess(context.Background(), &cosi.DriverGrantBucketAccessRequest{
-			BucketId:           "test-bucket",
-			Name:               "user1",
-			AuthenticationType: cosi.AuthenticationType_Key,
-			Parameters:         map[string]string{"different": "params"},
-		})
+				resp, err := env.srv.DriverGrantBucketAccess(t.Context(), &cosi.DriverGrantBucketAccessRequest{
+					BucketId:           "test-bucket",
+					Name:               accountID,
+					AuthenticationType: cosi.AuthenticationType_Key,
+				})
 
-		// Current behavior: the driver treats the user-exists conflict as
-		// idempotent success and proceeds with the policy update.
-		require.NoError(t, err)
-		require.NotEmpty(t, resp.AccountId)
+				requireGRPCCode(t, err, codes.FailedPrecondition)
+				require.Nil(t, resp)
+				require.Empty(t, env.s3Mock.getCalls())
+				calls := env.adminMock.getCalls()
+				require.Len(t, calls, 2)
+				require.Equal(t, "/create-user", calls[0].Path)
+				require.Equal(t, "/list-users", calls[1].Path)
+			})
+		}
 	})
 
 	t.Run("TC-C-036_iam_auth_returns_invalid_argument", func(t *testing.T) {
@@ -647,7 +671,7 @@ func TestDriverGrantBucketAccess(t *testing.T) {
 		})
 
 		requireGRPCCode(t, err, codes.InvalidArgument)
-		requireMessageContains(t, err, "IAM")
+		requireMessageContains(t, err, "the driver does not implement COSI IAM authentication")
 		require.Empty(t, env.adminMock.getCalls(), "should not call Admin API")
 		require.Empty(t, env.s3Mock.getCalls(), "should not call S3")
 	})
@@ -821,15 +845,7 @@ func TestDriverGrantBucketAccess(t *testing.T) {
 
 	t.Run("TC-C-043_parameters_passed_through", func(t *testing.T) {
 		t.Parallel()
-		env := setupComponentTest(t, &mockS3Handler{
-			onGetBucketPolicy: func(_ string) (int, string) {
-				return http.StatusNotFound, s3Error("NoSuchBucketPolicy", "no policy")
-			},
-		}, &mockAdminHandler{
-			onCreateUser: func(_ string) (int, string) {
-				return http.StatusCreated, ""
-			},
-		})
+		env := setupComponentTest(t, &mockS3Handler{}, &mockAdminHandler{})
 
 		// Verify the request with parameters is accepted and does not cause errors.
 		// The current driver does not use parameters, but the request should succeed.
@@ -843,6 +859,120 @@ func TestDriverGrantBucketAccess(t *testing.T) {
 		require.NoError(t, err)
 		require.NotEmpty(t, resp.AccountId)
 	})
+}
+
+func TestDriverGrantOnInvalidPolicy(t *testing.T) {
+	t.Parallel()
+
+	const accountID = "ba-test+account"
+	tests := []struct {
+		name    string
+		admin   *mockAdminHandler
+		cleanup bool
+	}{
+		{name: "new_user", admin: &mockAdminHandler{}, cleanup: true},
+		{name: "existing_user", admin: conflictingAdminUser(&auth.Account{Access: accountID, Secret: "stored", Role: auth.RoleUser})},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			env := setupComponentTest(t, &mockS3Handler{
+				onGetBucketPolicy: func(_ string) (int, string) {
+					return http.StatusOK, `{"Statement":[`
+				},
+			}, tc.admin)
+
+			resp, err := env.srv.DriverGrantBucketAccess(t.Context(), &cosi.DriverGrantBucketAccessRequest{
+				BucketId:           "test-bucket",
+				Name:               accountID,
+				AuthenticationType: cosi.AuthenticationType_Key,
+			})
+
+			requireGRPCCode(t, err, codes.Internal)
+			requireMessageContains(t, err, "invalid bucket policy JSON")
+			require.Nil(t, resp)
+			require.Equal(t, []string{http.MethodGet}, env.s3Mock.getMethods())
+			calls := env.adminMock.getCalls()
+			require.Len(t, calls, 2)
+			require.Equal(t, "/create-user", calls[0].Path)
+			if tc.cleanup {
+				require.Equal(t, "/delete-user", calls[1].Path)
+				require.Equal(t, "access=ba-test%2Baccount", calls[1].Query)
+			} else {
+				require.Equal(t, "/list-users", calls[1].Path)
+			}
+		})
+	}
+}
+
+func TestDriverGrantRequiresPersistedDriverStatement(t *testing.T) {
+	t.Parallel()
+
+	const accountID = "existing-user"
+	tests := []struct {
+		name           string
+		admin          *mockAdminHandler
+		policyStatus   int
+		returnedPolicy string
+		wantLastPath   string
+		denyReadBack   bool
+	}{
+		{
+			name:           "missing_policy_rolls_back_new_user",
+			admin:          &mockAdminHandler{},
+			policyStatus:   http.StatusNotFound,
+			returnedPolicy: s3Error("NoSuchBucketPolicy", "no policy"),
+			wantLastPath:   "/delete-user",
+		},
+		{
+			name:         "foreign_statement_does_not_count_as_grant",
+			admin:        conflictingAdminUser(&auth.Account{Access: accountID, Secret: "stored", Role: auth.RoleUser}),
+			policyStatus: http.StatusOK,
+			returnedPolicy: `{"Statement":[{"Sid":"Foreign","Effect":"Allow","Action":"s3:*",
+				"Resource":["arn:aws:s3:::test-bucket","arn:aws:s3:::test-bucket/*"],"Principal":{"AWS":["existing-user"]}}]}`,
+			wantLastPath: "/list-users",
+		},
+		{
+			name:           "read_back_error_leaves_existing_user",
+			admin:          conflictingAdminUser(&auth.Account{Access: accountID, Secret: "stored", Role: auth.RoleUser}),
+			policyStatus:   http.StatusNotFound,
+			returnedPolicy: s3Error("NoSuchBucketPolicy", "no policy"),
+			wantLastPath:   "/list-users",
+			denyReadBack:   true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var wrote atomic.Bool
+			env := setupComponentTest(t, &mockS3Handler{
+				onGetBucketPolicy: func(_ string) (int, string) {
+					if tc.denyReadBack && wrote.Load() {
+						return http.StatusForbidden, s3Error("AccessDenied", "read-back denied")
+					}
+					return tc.policyStatus, tc.returnedPolicy
+				},
+				onPutBucketPolicy: func(_, _ string) (int, string) {
+					wrote.Store(true)
+					return http.StatusNoContent, ""
+				},
+			}, tc.admin)
+
+			resp, err := env.srv.DriverGrantBucketAccess(t.Context(), &cosi.DriverGrantBucketAccessRequest{
+				BucketId:           "test-bucket",
+				Name:               accountID,
+				AuthenticationType: cosi.AuthenticationType_Key,
+			})
+
+			requireGRPCCode(t, err, codes.FailedPrecondition)
+			requireMessageContains(t, err, "gateway did not persist the bucket policy")
+			require.Nil(t, resp)
+			require.Equal(t, []string{http.MethodGet, http.MethodPut, http.MethodGet}, env.s3Mock.getMethods())
+			calls := env.adminMock.getCalls()
+			require.Len(t, calls, 2)
+			require.Equal(t, tc.wantLastPath, calls[1].Path)
+		})
+	}
 }
 
 // --- TC-C-050 ~ TC-C-057: DriverRevokeBucketAccess ---
@@ -912,6 +1042,33 @@ func TestDriverRevokeBucketAccess(t *testing.T) {
 		require.NoError(t, err)
 	})
 
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{name: "bucket_deleted", status: http.StatusNotFound, body: s3Error("NoSuchBucket", "bucket deleted")},
+		{name: "invalid_policy", status: http.StatusOK, body: `{"Statement":[`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			env := setupComponentTest(t, &mockS3Handler{
+				onGetBucketPolicy: func(_ string) (int, string) {
+					return tc.status, tc.body
+				},
+			}, &mockAdminHandler{})
+
+			_, err := env.srv.DriverRevokeBucketAccess(t.Context(), &cosi.DriverRevokeBucketAccessRequest{
+				BucketId:  "test-bucket",
+				AccountId: "user-to-delete",
+			})
+
+			require.NoError(t, err)
+			require.Equal(t, []string{http.MethodGet}, env.s3Mock.getMethods())
+			require.Equal(t, []adminCall{{Path: "/delete-user", Query: "access=user-to-delete"}}, env.adminMock.getCalls())
+		})
+	}
+
 	t.Run("TC-C-052_missing_bucket_id", func(t *testing.T) {
 		t.Parallel()
 		env := setupComponentTest(t, &mockS3Handler{}, &mockAdminHandler{})
@@ -972,18 +1129,37 @@ func TestDriverRevokeBucketAccess(t *testing.T) {
 
 	t.Run("TC-C-055_s3_get_bucket_policy_failure_propagates", func(t *testing.T) {
 		t.Parallel()
-		env := setupComponentTest(t, &mockS3Handler{
-			onGetBucketPolicy: func(_ string) (int, string) {
-				return http.StatusInternalServerError, s3Error("InternalError", "server error")
+		for _, tc := range []struct {
+			name string
+			get  func(string) (int, string)
+		}{
+			{
+				name: "access_denied",
+				get: func(_ string) (int, string) {
+					return http.StatusForbidden, s3Error("AccessDenied", "access denied")
+				},
 			},
-		}, &mockAdminHandler{})
+			{
+				name: "transport_error",
+				get: func(_ string) (int, string) {
+					panic(http.ErrAbortHandler)
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				env := setupComponentTest(t, &mockS3Handler{onGetBucketPolicy: tc.get}, &mockAdminHandler{})
 
-		_, err := env.srv.DriverRevokeBucketAccess(context.Background(), &cosi.DriverRevokeBucketAccessRequest{
-			BucketId:  "test-bucket",
-			AccountId: "AKID001",
-		})
+				resp, err := env.srv.DriverRevokeBucketAccess(t.Context(), &cosi.DriverRevokeBucketAccessRequest{
+					BucketId:  "test-bucket",
+					AccountId: "AKID001",
+				})
 
-		require.Error(t, err)
+				requireGRPCCode(t, err, codes.Internal)
+				require.Nil(t, resp)
+				require.Empty(t, env.adminMock.getCalls())
+			})
+		}
 	})
 
 	t.Run("TC-C-056_revoke_one_of_multiple", func(t *testing.T) {

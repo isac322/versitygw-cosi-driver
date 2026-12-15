@@ -26,10 +26,10 @@ type VersityGWInstance struct {
 	cmd           *exec.Cmd
 }
 
-// StartVersityGW launches an isolated versitygw instance for testing.
+// StartVersityGW launches an isolated versitygw instance with optional POSIX flags.
 // Each call creates a unique temp directory, random ports, and unique credentials.
 // The process and temp dir are automatically cleaned up via t.Cleanup().
-func StartVersityGW(t *testing.T) *VersityGWInstance {
+func StartVersityGW(t *testing.T, posixArgs ...string) *VersityGWInstance {
 	t.Helper()
 
 	versitygwBin, err := exec.LookPath("versitygw")
@@ -43,17 +43,19 @@ func StartVersityGW(t *testing.T) *VersityGWInstance {
 	accessKey := fmt.Sprintf("admin-%d", s3Port)
 	secretKey := fmt.Sprintf("secret-%d", s3Port)
 
-	// Global options must come before the subcommand.
-	cmd := exec.Command(
-		versitygwBin,
+	// Global options precede the subcommand; POSIX options precede the data directory.
+	args := make([]string, 0, 12+len(posixArgs))
+	args = append(args,
 		"--access", accessKey,
 		"--secret", secretKey,
 		"--port", fmt.Sprintf(":%d", s3Port),
 		"--admin-port", fmt.Sprintf(":%d", adminPort),
 		"--iam-dir", dataDir,
 		"posix",
-		dataDir,
 	)
+	args = append(args, posixArgs...)
+	args = append(args, dataDir)
+	cmd := exec.Command(versitygwBin, args...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 

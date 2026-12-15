@@ -556,7 +556,7 @@ Each gRPC RPC has required fields. The driver must validate these and return `IN
 - **When**: ValidateGrantAccessRequest is called
 - **Then**: Error with gRPC code INVALID_ARGUMENT, message indicates IAM authentication is not supported
 
-> This is a critical test: VersityGW has no STS, so the driver cannot provide IAM-based authentication. The driver MUST reject this request early with a clear error message rather than failing partway through the grant flow.
+> This is a critical test: the driver does not implement COSI IAM authentication. It MUST reject this request early with a clear error message rather than failing partway through the grant flow.
 
 #### TC-U-096: RevokeAccess with empty bucket_id
 

@@ -6,9 +6,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
+	"strings"
+	"sync"
 
 	smithy "github.com/aws/smithy-go"
-	"github.com/google/uuid"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/versity/versitygw/auth"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -25,6 +28,14 @@ type ProvisionerServer struct {
 	client     *versitygw.Client
 	s3Endpoint string // S3 endpoint returned in credentials for bucket consumers
 	region     string
+
+	accessLocksMu sync.Mutex
+	accessLocks   map[string]*bucketAccessLock
+}
+
+type bucketAccessLock struct {
+	mu   sync.Mutex
+	refs int // guarded by accessLocksMu
 }
 
 // NewProvisionerServer creates a new ProvisionerServer.
@@ -38,16 +49,13 @@ func NewProvisionerServer(client *versitygw.Client, s3Endpoint, region string) *
 }
 
 func mapToGRPCError(err error, msg string) error {
-	if errors.Is(err, auth.ErrUserExists) {
-		return status.Errorf(codes.AlreadyExists, "%s: %v", msg, err)
-	}
-	if errors.Is(err, auth.ErrNoSuchUser) {
-		return status.Errorf(codes.NotFound, "%s: %v", msg, err)
+	if errors.Is(err, versitygw.ErrBucketPolicyNotPersisted) {
+		return status.Errorf(codes.FailedPrecondition, "%s: %v", msg, err)
 	}
 
 	if apiErr, ok := errors.AsType[smithy.APIError](err); ok {
 		switch apiErr.ErrorCode() {
-		case "BucketAlreadyExists", "BucketAlreadyOwnedByYou":
+		case "BucketAlreadyExists":
 			return status.Errorf(codes.AlreadyExists, "%s: %v", msg, err)
 		case "NoSuchBucket":
 			return status.Errorf(codes.NotFound, "%s: %v", msg, err)
@@ -125,6 +133,11 @@ func (s *ProvisionerServer) DriverDeleteBucket(ctx context.Context, req *cosi.Dr
 	}
 
 	if err := s.client.DeleteBucket(ctx, req.GetBucketId()); err != nil {
+		if apiErr, ok := errors.AsType[smithy.APIError](err); ok && apiErr.ErrorCode() == "AccessDenied" {
+			if response, ok := errors.AsType[*smithyhttp.ResponseError](err); ok && response.HTTPStatusCode() == http.StatusForbidden {
+				return nil, status.Errorf(codes.FailedPrecondition, "delete bucket: %v", err)
+			}
+		}
 		return nil, mapToGRPCError(err, "delete bucket")
 	}
 
@@ -134,49 +147,63 @@ func (s *ProvisionerServer) DriverDeleteBucket(ctx context.Context, req *cosi.Dr
 // DriverGrantBucketAccess creates a user and grants it access to the bucket.
 func (s *ProvisionerServer) DriverGrantBucketAccess(ctx context.Context, req *cosi.DriverGrantBucketAccessRequest) (*cosi.DriverGrantBucketAccessResponse, error) {
 	bucketID := req.GetBucketId()
-	klog.V(4).InfoS("DriverGrantBucketAccess", "bucketId", bucketID, "name", req.GetName())
+	accountID := req.GetName()
+	klog.V(4).InfoS("DriverGrantBucketAccess", "bucketId", bucketID, "name", accountID)
 
 	if bucketID == "" {
 		return nil, status.Error(codes.InvalidArgument, "bucket_id is required")
 	}
-	if req.GetName() == "" {
+	if accountID == "" {
 		return nil, status.Error(codes.InvalidArgument, "name is required")
+	}
+	if strings.ContainsAny(accountID, "/*") {
+		return nil, status.Error(codes.InvalidArgument, "name must not contain '/' or '*'")
 	}
 
 	switch req.GetAuthenticationType() {
 	case cosi.AuthenticationType_Key:
 		// supported
 	case cosi.AuthenticationType_IAM:
-		return nil, status.Error(codes.InvalidArgument, "IAM authentication is not supported: VersityGW does not provide STS")
+		return nil, status.Error(codes.InvalidArgument, "the driver does not implement COSI IAM authentication")
 	default:
 		return nil, status.Errorf(codes.InvalidArgument, "unsupported authentication_type: %v", req.GetAuthenticationType())
 	}
 
-	accountName := "ba-" + uuid.New().String()[:8]
+	lock := s.lockBucketAccess(bucketID)
+	defer s.unlockBucketAccess(bucketID, lock)
+
 	secret, err := generateSecretKey()
 	if err != nil {
 		return nil, mapToGRPCError(err, "generate secret key")
 	}
 
-	// Create user on versitygw
-	err = s.client.CreateUser(ctx, accountName, secret, string(auth.RoleUser))
-	if err != nil && !errors.Is(err, auth.ErrUserExists) {
-		return nil, mapToGRPCError(err, fmt.Sprintf("create user %q", accountName))
+	createErr := s.client.CreateUser(ctx, accountID, secret, string(auth.RoleUser))
+	created := createErr == nil
+	if !created {
+		if !errors.Is(createErr, auth.ErrUserExists) {
+			return nil, mapToGRPCError(createErr, fmt.Sprintf("create user %q", accountID))
+		}
+		secret, err = s.existingUserSecret(ctx, accountID)
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	// Grant access via bucket policy
-	if err := s.client.PutBucketPolicy(ctx, bucketID, accountName); err != nil {
-		// Best-effort cleanup: delete the user we just created
-		_ = s.client.DeleteUser(ctx, accountName)
+	if err := s.client.PutBucketPolicy(ctx, bucketID, accountID); err != nil {
+		if created {
+			if cleanupErr := s.client.DeleteUser(context.WithoutCancel(ctx), accountID); cleanupErr != nil {
+				klog.ErrorS(cleanupErr, "Failed to roll back bucket access user", "accountId", accountID)
+			}
+		}
 		return nil, mapToGRPCError(err, "put bucket policy")
 	}
 
 	return &cosi.DriverGrantBucketAccessResponse{
-		AccountId: accountName,
+		AccountId: accountID,
 		Credentials: map[string]*cosi.CredentialDetails{
 			"s3": {
 				Secrets: map[string]string{
-					"accessKeyID":     accountName,
+					"accessKeyID":     accountID,
 					"accessSecretKey": secret,
 					"endpoint":        s.s3Endpoint,
 					"region":          s.region,
@@ -184,6 +211,24 @@ func (s *ProvisionerServer) DriverGrantBucketAccess(ctx context.Context, req *co
 			},
 		},
 	}, nil
+}
+
+func (s *ProvisionerServer) existingUserSecret(ctx context.Context, accountID string) (string, error) {
+	users, err := s.client.ListUsers(ctx)
+	if err != nil {
+		return "", status.Errorf(codes.FailedPrecondition, "cannot verify existing account %q: list users failed", accountID)
+	}
+	for i := range users {
+		account := &users[i]
+		if account.Access != accountID {
+			continue
+		}
+		if account.Role != auth.RoleUser {
+			return "", status.Errorf(codes.FailedPrecondition, "existing account %q must have the user role", accountID)
+		}
+		return account.Secret, nil
+	}
+	return "", status.Errorf(codes.FailedPrecondition, "existing account %q was not returned by list users", accountID)
 }
 
 // DriverRevokeBucketAccess removes the user's principal from the bucket policy and deletes the user.
@@ -199,17 +244,47 @@ func (s *ProvisionerServer) DriverRevokeBucketAccess(ctx context.Context, req *c
 		return nil, status.Error(codes.InvalidArgument, "account_id is required")
 	}
 
-	// Remove this user's principal from the bucket policy
+	lock := s.lockBucketAccess(bucketID)
+	defer s.unlockBucketAccess(bucketID, lock)
+
 	if err := s.client.RemoveBucketPolicyPrincipal(ctx, bucketID, accountID); err != nil {
 		return nil, mapToGRPCError(err, "remove bucket policy principal")
 	}
 
-	// Delete user (idempotent: ignore not-found)
-	if err := s.client.DeleteUser(ctx, accountID); err != nil && !errors.Is(err, auth.ErrNoSuchUser) {
+	if err := s.client.DeleteUser(ctx, accountID); err != nil {
 		return nil, mapToGRPCError(err, fmt.Sprintf("delete user %q", accountID))
 	}
 
 	return &cosi.DriverRevokeBucketAccessResponse{}, nil
+}
+
+// Hold the bucket lock through account creation and rollback so retries cannot
+// reuse an account while the grant that created it is still in flight.
+func (s *ProvisionerServer) lockBucketAccess(bucket string) *bucketAccessLock {
+	s.accessLocksMu.Lock()
+	if s.accessLocks == nil {
+		s.accessLocks = make(map[string]*bucketAccessLock)
+	}
+	lock := s.accessLocks[bucket]
+	if lock == nil {
+		lock = &bucketAccessLock{}
+		s.accessLocks[bucket] = lock
+	}
+	lock.refs++
+	s.accessLocksMu.Unlock()
+
+	lock.mu.Lock()
+	return lock
+}
+
+func (s *ProvisionerServer) unlockBucketAccess(bucket string, lock *bucketAccessLock) {
+	lock.mu.Unlock()
+	s.accessLocksMu.Lock()
+	lock.refs--
+	if lock.refs == 0 {
+		delete(s.accessLocks, bucket)
+	}
+	s.accessLocksMu.Unlock()
 }
 
 func generateSecretKey() (string, error) {

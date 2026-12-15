@@ -106,12 +106,12 @@ spec:
   protocol: s3
 ```
 
-This creates an IAM user on VersityGW, attaches a bucket policy, and writes the credentials to a Secret:
+This creates a VersityGW account named after the BucketAccess (`ba-<BucketAccess UID>`), adds it to the bucket policy, and writes the credentials to a Secret:
 
 ```bash
 $ kubectl get secret my-bucket-credentials -o jsonpath='{.data}' | jq 'map_values(@base64d)'
 {
-  "accessKeyID": "ba-a1b2c3d4",
+  "accessKeyID": "ba-6f1c2d3e-4b5a-4c7d-8e9f-0a1b2c3d4e5f",
   "accessSecretKey": "...",
   "endpoint": "http://versitygw:7070",
   "region": "us-east-1"

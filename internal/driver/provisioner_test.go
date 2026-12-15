@@ -10,7 +10,6 @@ import (
 
 	smithy "github.com/aws/smithy-go"
 	"github.com/stretchr/testify/require"
-	"github.com/versity/versitygw/auth"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	cosi "sigs.k8s.io/container-object-storage-interface/proto"
@@ -48,18 +47,7 @@ func TestMapToGRPCError(t *testing.T) {
 		err      error
 		msg      string
 		wantCode codes.Code
-		wantMsg  string
 	}{
-		// TC-U-080: S3 BucketAlreadyOwnedByYou -> codes.AlreadyExists
-		// Note: mapToGRPCError always returns an error; the idempotent nil return
-		// for BucketAlreadyOwnedByYou is handled in CreateBucket at the client layer.
-		// Here we verify the error code mapping path.
-		{
-			name:     "TC-U-080_bucket_already_owned_by_you",
-			err:      &mockAPIError{code: "BucketAlreadyOwnedByYou", message: "owned"},
-			msg:      "create bucket",
-			wantCode: codes.AlreadyExists,
-		},
 		// TC-U-081: S3 BucketAlreadyExists -> codes.AlreadyExists
 		{
 			name:     "TC-U-081_bucket_already_exists",
@@ -90,29 +78,6 @@ func TestMapToGRPCError(t *testing.T) {
 			err:      &mockAPIError{code: "InternalError", message: "server error"},
 			msg:      "operation",
 			wantCode: codes.Internal,
-		},
-		// TC-U-085: Admin user exists -> codes.AlreadyExists
-		{
-			name:     "TC-U-085_admin_user_exists",
-			err:      auth.ErrUserExists,
-			msg:      "create user",
-			wantCode: codes.AlreadyExists,
-			wantMsg:  "create user",
-		},
-		// TC-U-086: Admin no such user -> codes.NotFound
-		{
-			name:     "TC-U-086_admin_no_such_user",
-			err:      auth.ErrNoSuchUser,
-			msg:      "delete user",
-			wantCode: codes.NotFound,
-			wantMsg:  "delete user",
-		},
-		// TC-U-087: Wrapped admin user exists -> codes.AlreadyExists
-		{
-			name:     "TC-U-087_wrapped_user_exists",
-			err:      fmt.Errorf("outer: %w", auth.ErrUserExists),
-			msg:      "test",
-			wantCode: codes.AlreadyExists,
 		},
 		// TC-U-088: Context canceled -> codes.Canceled
 		{
@@ -164,9 +129,6 @@ func TestMapToGRPCError(t *testing.T) {
 			st, ok := status.FromError(result)
 			require.True(t, ok, "expected gRPC status error")
 			require.Equal(t, tt.wantCode, st.Code())
-			if tt.wantMsg != "" {
-				require.Contains(t, st.Message(), tt.wantMsg)
-			}
 		})
 	}
 }
@@ -494,20 +456,31 @@ func TestRequestValidation(t *testing.T) {
 		require.Contains(t, st.Message(), "bucket_id")
 	})
 
-	// TC-U-093: GrantAccess with empty name
-	t.Run("TC-U-093_grant_access_with_empty_name", func(t *testing.T) {
+	t.Run("TC-U-093_grant_access_with_invalid_name", func(t *testing.T) {
 		t.Parallel()
 
-		_, err := server.DriverGrantBucketAccess(context.Background(), &cosi.DriverGrantBucketAccessRequest{
-			BucketId:           "bucket1",
-			Name:               "",
-			AuthenticationType: cosi.AuthenticationType_Key,
-		})
-		require.Error(t, err)
-		st, ok := status.FromError(err)
-		require.True(t, ok)
-		require.Equal(t, codes.InvalidArgument, st.Code())
-		require.Contains(t, st.Message(), "name")
+		for _, tc := range []struct {
+			name    string
+			account string
+		}{
+			{name: "empty"},
+			{name: "slash", account: "nested/account"},
+			{name: "wildcard", account: "*"},
+			{name: "embedded_wildcard", account: "ba-*suffix"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				resp, err := server.DriverGrantBucketAccess(t.Context(), &cosi.DriverGrantBucketAccessRequest{
+					BucketId:           "bucket1",
+					Name:               tc.account,
+					AuthenticationType: cosi.AuthenticationType_Key,
+				})
+				require.Nil(t, resp)
+				require.Equal(t, codes.InvalidArgument, status.Code(err))
+				require.Contains(t, status.Convert(err).Message(), "name")
+			})
+		}
 	})
 
 	// TC-U-094: GrantAccess with unknown auth type
@@ -539,7 +512,7 @@ func TestRequestValidation(t *testing.T) {
 		st, ok := status.FromError(err)
 		require.True(t, ok)
 		require.Equal(t, codes.InvalidArgument, st.Code())
-		require.Contains(t, st.Message(), "IAM")
+		require.Equal(t, "the driver does not implement COSI IAM authentication", st.Message())
 	})
 
 	// TC-U-096: RevokeAccess with empty bucket_id
