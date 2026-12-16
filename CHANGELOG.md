@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0-rc.2] - 2026-12-17
+
 ### Added
 
 - Provision access through VersityGW standalone IAM and store issued keys in
@@ -44,7 +46,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Socket startup preserves live listeners, regular files, and symlinks. The
   deployment gives both containers the same `COSI_ENDPOINT`, and the driver
   stops gRPC forcibly if it cannot drain requests within 15 seconds.
-
 - `DriverGrantBucketAccess` now reads back each changed bucket policy after
   `PutBucketPolicy` and fails with `FailedPrecondition` when the gateway did not
   persist the statement (for example `--nometa` or an S3 proxy without a meta
@@ -496,7 +497,8 @@ upgrade; see the README for the migration steps.
 - GitHub Actions CI/CD pipeline with container image and Helm chart releases.
 - Dockerfile with multi-stage build and security hardening.
 
-[Unreleased]: https://github.com/isac322/versitygw-cosi-driver/compare/app-v0.8.0-rc.1...HEAD
+[Unreleased]: https://github.com/isac322/versitygw-cosi-driver/compare/app-v0.8.0-rc.2...HEAD
+[0.8.0-rc.2]: https://github.com/isac322/versitygw-cosi-driver/compare/app-v0.8.0-rc.1...app-v0.8.0-rc.2
 [0.8.0-rc.1]: https://github.com/isac322/versitygw-cosi-driver/compare/app-v0.7.0...app-v0.8.0-rc.1
 [0.7.0]: https://github.com/isac322/versitygw-cosi-driver/compare/app-v0.6.0...app-v0.7.0
 [0.6.0]: https://github.com/isac322/versitygw-cosi-driver/compare/app-v0.5.1...app-v0.6.0
