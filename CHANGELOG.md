@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Allow a separate S3 endpoint in bucket credentials through
+  `VERSITYGW_S3_ADVERTISED_ENDPOINT`, its CLI flag, or the corresponding Helm value.
+- Support opt-in `read-only`, `write-only`, and `read-write` BucketAccessClass
+  presets. Omitted `accessMode` and `full` keep the existing wildcard grant.
+- Support `COSI_ENDPOINT` and document rotating credentials with a replacement
+  BucketAccess.
+
+### Fixed
+
+- Leave conflicting bucket policy statements untouched and return `AlreadyExists`
+  on grant. Reject compacted policies above 20,480 bytes before sending them
+  to the gateway and roll back a newly created user.
+- Redact gateway error bodies and URLs from gRPC errors. Return
+  `FailedPrecondition` for gateway credential failures and `PermissionDenied`
+  for forbidden bucket deletion, while still checking expected ownership.
+- Reject gateway URLs with unsupported schemes, userinfo, queries, or fragments.
+- Validate Unix socket paths, refuse to unlink anything except a confirmed
+  stale socket, and limit graceful shutdown to 15 seconds.
+
 ## [0.7.1] - 2026-12-16
 
 ### Changed

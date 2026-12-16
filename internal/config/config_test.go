@@ -9,6 +9,7 @@ import (
 // validConfig returns a Config with all required fields set to valid values.
 func validConfig() Config {
 	return Config{
+		Endpoint:       DefaultEndpoint,
 		DriverName:     "versitygw.cosi.dev",
 		S3Endpoint:     "https://s3.example.com",
 		AdminEndpoint:  "https://admin.example.com",
@@ -112,4 +113,52 @@ func TestApplyDefaultsPreservesExplicitRegion(t *testing.T) {
 	cfg.Region = "eu-west-1"
 	cfg.ApplyDefaults()
 	require.Equal(t, "eu-west-1", cfg.Region)
+}
+
+func TestAdvertisedEndpointDefaults(t *testing.T) {
+	t.Parallel()
+
+	cfg := validConfig()
+	cfg.ApplyDefaults()
+	require.Equal(t, cfg.S3Endpoint, cfg.S3AdvertisedEndpoint)
+
+	cfg.S3AdvertisedEndpoint = "https://s3.storage.svc.cluster.local:7070"
+	cfg.ApplyDefaults()
+	require.NoError(t, cfg.Validate())
+	require.Equal(t, "https://s3.storage.svc.cluster.local:7070", cfg.S3AdvertisedEndpoint)
+}
+
+func TestValidateRejectsUnsafeGatewayURLs(t *testing.T) {
+	t.Parallel()
+
+	for name, value := range map[string]string{
+		"scheme":         "ftp://gateway.example.com",
+		"userinfo":       "http://admin:private@gateway.example.com",
+		"query":          "https://gateway.example.com?secret=private",
+		"empty query":    "https://gateway.example.com?",
+		"fragment":       "https://gateway.example.com#private",
+		"empty fragment": "https://gateway.example.com#",
+		"empty hostname": "https://:7070",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := validConfig()
+			for _, endpoint := range []struct {
+				name  string
+				field *string
+			}{
+				{"versitygw-s3-endpoint", &cfg.S3Endpoint},
+				{"versitygw-admin-endpoint", &cfg.AdminEndpoint},
+				{"versitygw-s3-advertised-endpoint", &cfg.S3AdvertisedEndpoint},
+			} {
+				old := *endpoint.field
+				*endpoint.field = value
+				err := cfg.Validate()
+				require.ErrorContains(t, err, endpoint.name)
+				require.NotContains(t, err.Error(), value)
+				*endpoint.field = old
+			}
+		})
+	}
 }

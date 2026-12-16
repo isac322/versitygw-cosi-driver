@@ -3,10 +3,12 @@ package versitygw
 import (
 	"encoding/json"
 	"encoding/xml"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -262,8 +264,8 @@ func TestBucketPolicyEditsPreserveForeignStatements(t *testing.T) {
 	const original = prefix + foreign + `]}`
 	client, store := newTestPolicyStore(t, original)
 
-	require.NoError(t, client.PutBucketPolicy(t.Context(), "test-bucket", "new-user"))
-	require.NoError(t, client.PutBucketPolicy(t.Context(), "test-bucket", "new-user"))
+	require.NoError(t, client.PutBucketPolicy(t.Context(), "test-bucket", "new-user", AccessFull))
+	require.NoError(t, client.PutBucketPolicy(t.Context(), "test-bucket", "new-user", AccessFull))
 
 	policy, writes := store.snapshot()
 	require.JSONEq(t, prefix+foreign+`,`+driverGrant+`]}`, policy)
@@ -372,49 +374,42 @@ func TestParseAdminError(t *testing.T) {
 		statusCode int
 		body       string
 		operation  string
-		wantSub    string
 	}{
 		{
 			name:       "xml_error_with_code_and_message",
 			statusCode: http.StatusBadRequest,
 			body:       `<Error><Code>InvalidBucketName</Code><Message>bucket name is invalid</Message></Error>`,
 			operation:  "create bucket",
-			wantSub:    "InvalidBucketName: bucket name is invalid",
 		},
 		{
 			name:       "xml_error_includes_operation",
 			statusCode: http.StatusConflict,
 			body:       `<Error><Code>BucketAlreadyExists</Code><Message>exists</Message></Error>`,
 			operation:  "create bucket",
-			wantSub:    "create bucket: BucketAlreadyExists",
 		},
 		{
 			name:       "non_xml_body_shows_status",
 			statusCode: http.StatusInternalServerError,
 			body:       "internal server error",
 			operation:  "list users",
-			wantSub:    "unexpected status 500",
 		},
 		{
-			name:       "non_xml_body_includes_raw_body",
+			name:       "json_body_is_redacted",
 			statusCode: http.StatusInternalServerError,
-			body:       "something went wrong",
+			body:       `{"message":"upstream credential"}`,
 			operation:  "list users",
-			wantSub:    "something went wrong",
 		},
 		{
 			name:       "empty_body",
 			statusCode: http.StatusForbidden,
 			body:       "",
 			operation:  "delete user",
-			wantSub:    "unexpected status 403",
 		},
 		{
 			name:       "xml_without_code_falls_back",
 			statusCode: http.StatusBadGateway,
 			body:       `<Error><Message>no code field</Message></Error>`,
 			operation:  "test op",
-			wantSub:    "unexpected status 502",
 		},
 	}
 
@@ -427,7 +422,7 @@ func TestParseAdminError(t *testing.T) {
 			}
 			err := c.parseAdminError(resp, tt.operation)
 			require.Error(t, err)
-			require.Contains(t, err.Error(), tt.wantSub)
+			require.EqualError(t, err, tt.operation+": unexpected admin status "+strconv.Itoa(tt.statusCode))
 		})
 	}
 }

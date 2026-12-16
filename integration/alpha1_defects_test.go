@@ -229,7 +229,7 @@ func TestAlpha1_QA13_DeleteRejectsForeignBucket(t *testing.T) {
 	foreign := createAlpha1ForeignBucket(t, gw, bucket)
 
 	_, err := srv.DriverDeleteBucket(t.Context(), &cosi.DriverDeleteBucketRequest{BucketId: bucket})
-	require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+	require.Equal(t, codes.PermissionDenied, status.Code(err), "%v", err)
 	requireAlpha1BucketOwner(t, foreign, bucket, alpha1ForeignOwner)
 
 	owned := createAlpha1Bucket(t, srv, "qa-owned-delete")

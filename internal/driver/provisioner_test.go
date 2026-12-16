@@ -35,7 +35,7 @@ func TestNewProvisionerServer(t *testing.T) {
 	server := NewProvisionerServer(client, "http://localhost:7070", "us-east-1")
 
 	require.NotNil(t, server)
-	require.Equal(t, "http://localhost:7070", server.s3Endpoint)
+	require.Equal(t, "http://localhost:7070", server.s3AdvertisedEndpoint)
 	require.Equal(t, "us-east-1", server.region)
 }
 
@@ -394,7 +394,7 @@ func TestRequestValidation(t *testing.T) {
 	// before any client calls.
 	server := &ProvisionerServer{
 		client:     nil,
-		s3Endpoint: "http://localhost:7070",
+		s3AdvertisedEndpoint: "http://localhost:7070",
 		region:     "us-east-1",
 	}
 

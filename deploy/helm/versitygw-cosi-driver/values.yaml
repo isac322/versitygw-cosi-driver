@@ -56,6 +56,8 @@ versitygw:
   serviceName: "versitygw"
   # S3 API endpoint. If empty, derived as http://<serviceName>:<s3Port>.
   s3Endpoint: ""
+  # S3 endpoint returned to bucket consumers. If empty, uses s3Endpoint.
+  s3AdvertisedEndpoint: ""
   # S3 API port (used when s3Endpoint is empty).
   s3Port: 7070
   # Admin API endpoint. If empty, derived as http://<serviceName>:<adminPort>.

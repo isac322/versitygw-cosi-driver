@@ -433,7 +433,7 @@ func TestDriverDeleteBucket(t *testing.T) {
 		require.Equal(t, "admin", calls[0].ExpectedBucketOwner)
 	})
 
-	t.Run("foreign_owner_returns_failed_precondition", func(t *testing.T) {
+	t.Run("forbidden_delete_returns_permission_denied", func(t *testing.T) {
 		t.Parallel()
 		env := setupComponentTest(t, &mockS3Handler{
 			onDeleteBucket: func(_ string) (int, string) {
@@ -445,7 +445,9 @@ func TestDriverDeleteBucket(t *testing.T) {
 			BucketId: "foreign-bucket",
 		})
 
-		requireGRPCCode(t, err, codes.FailedPrecondition)
+		requireGRPCCode(t, err, codes.PermissionDenied)
+		requireMessageContains(t, err, "gateway denied the operation")
+		require.NotContains(t, status.Convert(err).Message(), "bucket owner does not match")
 		require.Nil(t, resp)
 	})
 
@@ -522,6 +524,7 @@ func TestDriverGrantBucketAccess(t *testing.T) {
 			BucketId:           "test-bucket",
 			Name:               accountID,
 			AuthenticationType: cosi.AuthenticationType_Key,
+			Parameters:         map[string]string{"accessMode": "full"},
 		})
 
 		require.NoError(t, err)
@@ -861,6 +864,109 @@ func TestDriverGrantBucketAccess(t *testing.T) {
 	})
 }
 
+func TestInvalidAccessModeHasNoSideEffects(t *testing.T) {
+	t.Parallel()
+
+	for _, mode := range []string{"", "read", "READ-ONLY"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			env := setupComponentTest(t, &mockS3Handler{}, &mockAdminHandler{})
+			_, err := env.srv.DriverGrantBucketAccess(t.Context(), &cosi.DriverGrantBucketAccessRequest{
+				BucketId:           "test-bucket",
+				Name:               "ba-test",
+				AuthenticationType: cosi.AuthenticationType_Key,
+				Parameters:         map[string]string{"accessMode": mode},
+			})
+			requireGRPCCode(t, err, codes.InvalidArgument)
+			require.Empty(t, env.s3Mock.getCalls())
+			require.Empty(t, env.adminMock.getCalls())
+		})
+	}
+}
+
+func TestGrantPolicyPreflightRollsBackNewUser(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		policy string
+		code   codes.Code
+	}{
+		{name: "oversized", policy: `{"Id":"` + strings.Repeat("a", 20_480) + `","Statement":[]}`, code: codes.ResourceExhausted},
+		{name: "foreign SID", policy: `{"Statement":[{"Sid":"VersityGWCOSIDriver","Effect":"Deny"}]}`, code: codes.AlreadyExists},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			env := setupComponentTest(t, &mockS3Handler{
+				onGetBucketPolicy: func(_ string) (int, string) { return http.StatusOK, tc.policy },
+			}, &mockAdminHandler{})
+			_, err := env.srv.DriverGrantBucketAccess(t.Context(), &cosi.DriverGrantBucketAccessRequest{
+				BucketId:           "test-bucket",
+				Name:               "ba-test",
+				AuthenticationType: cosi.AuthenticationType_Key,
+			})
+			requireGRPCCode(t, err, tc.code)
+			require.Equal(t, []string{http.MethodGet}, env.s3Mock.getMethods())
+			calls := env.adminMock.getCalls()
+			require.Len(t, calls, 2)
+			require.Equal(t, "/create-user", calls[0].Path)
+			require.Equal(t, "/delete-user", calls[1].Path)
+			require.Equal(t, "access=ba-test", calls[1].Query)
+		})
+	}
+}
+
+func TestGatewayErrorsReturnOnlyAllowlistedMessages(t *testing.T) {
+	t.Parallel()
+
+	const upstream = "https://internal.example.com/root-secret"
+	t.Run("S3 XML authentication failure", func(t *testing.T) {
+		t.Parallel()
+		env := setupComponentTest(t, &mockS3Handler{
+			onDeleteBucket: func(_ string) (int, string) {
+				return http.StatusForbidden, s3Error("SignatureDoesNotMatch", upstream)
+			},
+		}, &mockAdminHandler{})
+		_, err := env.srv.DriverDeleteBucket(t.Context(), &cosi.DriverDeleteBucketRequest{BucketId: "test-bucket"})
+		requireGRPCCode(t, err, codes.FailedPrecondition)
+		require.Equal(t, "delete bucket: gateway rejected the driver's credentials", status.Convert(err).Message())
+	})
+
+	for _, tc := range []struct {
+		name    string
+		body    string
+		code    codes.Code
+		message string
+	}{
+		{
+			name:    "authentication XML",
+			body:    s3Error("InvalidAccessKeyId", upstream),
+			code:    codes.FailedPrecondition,
+			message: "create user: gateway rejected the driver's credentials",
+		},
+		{
+			name:    "unexpected JSON",
+			body:    `{"error":"` + upstream + `"}`,
+			code:    codes.Internal,
+			message: "create user: operation failed",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			env := setupComponentTest(t, &mockS3Handler{}, &mockAdminHandler{
+				onCreateUser: func(_ string) (int, string) { return http.StatusForbidden, tc.body },
+			})
+			_, err := env.srv.DriverGrantBucketAccess(t.Context(), &cosi.DriverGrantBucketAccessRequest{
+				BucketId:           "test-bucket",
+				Name:               "ba-test",
+				AuthenticationType: cosi.AuthenticationType_Key,
+			})
+			requireGRPCCode(t, err, tc.code)
+			require.Equal(t, tc.message, status.Convert(err).Message())
+		})
+	}
+}
+
 func TestDriverGrantOnInvalidPolicy(t *testing.T) {
 	t.Parallel()
 
@@ -889,7 +995,7 @@ func TestDriverGrantOnInvalidPolicy(t *testing.T) {
 			})
 
 			requireGRPCCode(t, err, codes.Internal)
-			requireMessageContains(t, err, "invalid bucket policy JSON")
+			requireMessageContains(t, err, "put bucket policy: operation failed")
 			require.Nil(t, resp)
 			require.Equal(t, []string{http.MethodGet}, env.s3Mock.getMethods())
 			calls := env.adminMock.getCalls()

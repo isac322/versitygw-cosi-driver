@@ -4,26 +4,34 @@ package config
 import (
 	"errors"
 	"net/url"
+	"strings"
 )
 
 // DefaultRegion is the default AWS region used when none is specified.
 const DefaultRegion = "us-east-1"
 
+// DefaultEndpoint is the default COSI Unix socket path.
+const DefaultEndpoint = "/var/lib/cosi/cosi.sock"
+
 // Config holds the driver configuration parsed from flags and environment variables.
 type Config struct {
-	Endpoint       string
-	DriverName     string
-	S3Endpoint     string
-	AdminEndpoint  string
-	AdminAccessKey string
-	AdminSecretKey string
-	Region         string
+	Endpoint             string
+	DriverName           string
+	S3Endpoint           string
+	S3AdvertisedEndpoint string
+	AdminEndpoint        string
+	AdminAccessKey       string
+	AdminSecretKey       string
+	Region               string
 }
 
 // ApplyDefaults fills in default values for optional fields.
 func (c *Config) ApplyDefaults() {
 	if c.Region == "" {
 		c.Region = DefaultRegion
+	}
+	if c.S3AdvertisedEndpoint == "" {
+		c.S3AdvertisedEndpoint = c.S3Endpoint
 	}
 }
 
@@ -33,17 +41,20 @@ func (c *Config) Validate() error {
 	if c.DriverName == "" {
 		return errors.New("driver-name is required")
 	}
-	if c.S3Endpoint == "" {
-		return errors.New("versitygw-s3-endpoint is required")
+	if _, err := socketPath(c.Endpoint); err != nil {
+		return err
 	}
-	if u, err := url.Parse(c.S3Endpoint); err != nil || u.Scheme == "" || u.Host == "" {
-		return errors.New("versitygw-s3-endpoint must be a valid URL with scheme and host")
-	}
-	if c.AdminEndpoint == "" {
-		return errors.New("versitygw-admin-endpoint is required")
-	}
-	if u, err := url.Parse(c.AdminEndpoint); err != nil || u.Scheme == "" || u.Host == "" {
-		return errors.New("versitygw-admin-endpoint must be a valid URL with scheme and host")
+	for _, endpoint := range []struct{ name, value string }{
+		{"versitygw-s3-endpoint", c.S3Endpoint},
+		{"versitygw-admin-endpoint", c.AdminEndpoint},
+		{"versitygw-s3-advertised-endpoint", c.S3AdvertisedEndpoint},
+	} {
+		if endpoint.value == "" && endpoint.name == "versitygw-s3-advertised-endpoint" {
+			continue
+		}
+		if !validHTTPURL(endpoint.value) {
+			return errors.New(endpoint.name + " must be an HTTP(S) URL with a host and without userinfo, query, or fragment")
+		}
 	}
 	if c.AdminAccessKey == "" {
 		return errors.New("admin-access is required")
@@ -52,4 +63,11 @@ func (c *Config) Validate() error {
 		return errors.New("admin-secret is required")
 	}
 	return nil
+}
+
+func validHTTPURL(value string) bool {
+	u, err := url.Parse(value)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") &&
+		u.Hostname() != "" && u.User == nil && u.RawQuery == "" && !u.ForceQuery &&
+		!strings.Contains(value, "#")
 }
