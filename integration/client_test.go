@@ -178,7 +178,7 @@ func TestPutBucketPolicy(t *testing.T) {
 	err = client.CreateUser(ctx, "policyuser", "secret12345678", "user")
 	require.NoError(t, err)
 
-	err = client.PutBucketPolicy(ctx, "policy-test", "policyuser")
+	err = client.PutBucketPolicy(ctx, "policy-test", "policyuser", versitygw.AccessFull)
 	require.NoError(t, err)
 }
 
@@ -197,11 +197,11 @@ func TestPutBucketPolicyMerge(t *testing.T) {
 	require.NoError(t, err)
 
 	// Add first principal
-	err = client.PutBucketPolicy(ctx, "merge-policy", "mergeuser1")
+	err = client.PutBucketPolicy(ctx, "merge-policy", "mergeuser1", versitygw.AccessFull)
 	require.NoError(t, err)
 
 	// Add second principal (should merge, not overwrite)
-	err = client.PutBucketPolicy(ctx, "merge-policy", "mergeuser2")
+	err = client.PutBucketPolicy(ctx, "merge-policy", "mergeuser2", versitygw.AccessFull)
 	require.NoError(t, err)
 
 	// Both users should have access
@@ -237,9 +237,9 @@ func TestRemoveBucketPolicyPrincipal(t *testing.T) {
 	require.NoError(t, err)
 
 	// Grant both users
-	err = client.PutBucketPolicy(ctx, "remove-principal", "rmuser1")
+	err = client.PutBucketPolicy(ctx, "remove-principal", "rmuser1", versitygw.AccessFull)
 	require.NoError(t, err)
-	err = client.PutBucketPolicy(ctx, "remove-principal", "rmuser2")
+	err = client.PutBucketPolicy(ctx, "remove-principal", "rmuser2", versitygw.AccessFull)
 	require.NoError(t, err)
 
 	// Remove first user's principal
@@ -269,9 +269,9 @@ func TestPutBucketPolicyDuplicate(t *testing.T) {
 	require.NoError(t, err)
 
 	// Add same principal twice — should be idempotent
-	err = client.PutBucketPolicy(ctx, "dup-policy", "dupuser")
+	err = client.PutBucketPolicy(ctx, "dup-policy", "dupuser", versitygw.AccessFull)
 	require.NoError(t, err)
-	err = client.PutBucketPolicy(ctx, "dup-policy", "dupuser")
+	err = client.PutBucketPolicy(ctx, "dup-policy", "dupuser", versitygw.AccessFull)
 	require.NoError(t, err)
 
 	// User should still have access (no duplicate entry issues)
@@ -310,7 +310,7 @@ func TestRemoveBucketPolicyPrincipalNonExistent(t *testing.T) {
 	err = client.CreateUser(ctx, "keepuser", "secret1234567890", "user")
 	require.NoError(t, err)
 
-	err = client.PutBucketPolicy(ctx, "rm-nonexist", "keepuser")
+	err = client.PutBucketPolicy(ctx, "rm-nonexist", "keepuser", versitygw.AccessFull)
 	require.NoError(t, err)
 
 	// Remove a principal that doesn't exist in the policy — should not affect existing
@@ -339,7 +339,7 @@ func TestRemoveBucketPolicyLastPrincipal(t *testing.T) {
 	err = client.CreateUser(ctx, "lastuser", "secret1234567890", "user")
 	require.NoError(t, err)
 
-	err = client.PutBucketPolicy(ctx, "remove-last", "lastuser")
+	err = client.PutBucketPolicy(ctx, "remove-last", "lastuser", versitygw.AccessFull)
 	require.NoError(t, err)
 
 	// Remove the only principal — policy should be deleted

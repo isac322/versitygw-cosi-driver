@@ -89,6 +89,9 @@
         "s3Endpoint": {
           "type": "string"
         },
+        "s3AdvertisedEndpoint": {
+          "type": "string"
+        },
         "s3Port": {
           "type": "integer",
           "minimum": 1,

@@ -74,6 +74,7 @@ This does not delete BucketClass, BucketAccessClass, or any provisioned Bucket/B
 | `sidecar.securityContext` | object | see `values.yaml` | Security context for sidecar container |
 | `versitygw.serviceName` | string | `versitygw` | VersityGW service name for endpoint derivation |
 | `versitygw.s3Endpoint` | string | `""` | S3 API endpoint (derived from serviceName if empty) |
+| `versitygw.s3AdvertisedEndpoint` | string | `""` | S3 endpoint returned to bucket consumers (defaults to the effective S3 API endpoint) |
 | `versitygw.s3Port` | int | `7070` | S3 API port (used when s3Endpoint is empty) |
 | `versitygw.adminEndpoint` | string | `""` | Admin API endpoint (derived from serviceName if empty) |
 | `versitygw.adminPort` | int | `7071` | Admin API port (used when adminEndpoint is empty) |
@@ -91,6 +92,7 @@ This does not delete BucketClass, BucketAccessClass, or any provisioned Bucket/B
 | `bucketAccessClass.create` | bool | `true` | Create a default BucketAccessClass |
 | `bucketAccessClass.name` | string | `""` | BucketAccessClass name (defaults to `versitygw`) |
 | `bucketAccessClass.authenticationType` | string | `Key` | Authentication type. Only `Key` is supported. |
+| `bucketAccessClass.parameters` | object | `{}` | Optional `accessMode`: `full`, `read-only`, `write-only`, or `read-write` |
 | `podSecurityContext` | object | see `values.yaml` | Pod-level security context |
 | `nodeSelector` | object | `{}` | Node selector |
 | `tolerations` | list | `[]` | Tolerations |

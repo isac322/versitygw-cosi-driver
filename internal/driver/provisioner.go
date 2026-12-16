@@ -6,12 +6,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net/http"
 	"strings"
 	"sync"
 
 	smithy "github.com/aws/smithy-go"
-	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/versity/versitygw/auth"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -25,9 +23,9 @@ import (
 type ProvisionerServer struct {
 	cosi.UnimplementedProvisionerServer
 
-	client     *versitygw.Client
-	s3Endpoint string // S3 endpoint returned in credentials for bucket consumers
-	region     string
+	client               *versitygw.Client
+	s3AdvertisedEndpoint string
+	region               string
 
 	accessLocksMu sync.Mutex
 	accessLocks   map[string]*bucketAccessLock
@@ -39,41 +37,47 @@ type bucketAccessLock struct {
 }
 
 // NewProvisionerServer creates a new ProvisionerServer.
-// s3Endpoint is the S3 API URL that bucket consumers will use.
-func NewProvisionerServer(client *versitygw.Client, s3Endpoint, region string) *ProvisionerServer {
+// s3AdvertisedEndpoint is the S3 API URL that bucket consumers will use.
+func NewProvisionerServer(client *versitygw.Client, s3AdvertisedEndpoint, region string) *ProvisionerServer {
 	return &ProvisionerServer{
-		client:     client,
-		s3Endpoint: s3Endpoint,
-		region:     region,
+		client:               client,
+		s3AdvertisedEndpoint: s3AdvertisedEndpoint,
+		region:               region,
 	}
 }
 
 func mapToGRPCError(err error, msg string) error {
-	if errors.Is(err, versitygw.ErrBucketPolicyNotPersisted) {
-		return status.Errorf(codes.FailedPrecondition, "%s: %v", msg, err)
+	switch {
+	case errors.Is(err, versitygw.ErrGatewayAuth):
+		return status.Errorf(codes.FailedPrecondition, "%s: %s", msg, versitygw.ErrGatewayAuth)
+	case errors.Is(err, versitygw.ErrPermissionDenied):
+		return status.Errorf(codes.PermissionDenied, "%s: %s", msg, versitygw.ErrPermissionDenied)
+	case errors.Is(err, versitygw.ErrPolicyTooLarge):
+		return status.Errorf(codes.ResourceExhausted, "%s: %s", msg, versitygw.ErrPolicyTooLarge)
+	case errors.Is(err, versitygw.ErrPolicyStatementConflict):
+		return status.Errorf(codes.AlreadyExists, "%s: %s", msg, versitygw.ErrPolicyStatementConflict)
+	case errors.Is(err, versitygw.ErrBucketPolicyNotPersisted):
+		return status.Errorf(codes.FailedPrecondition, "%s: %s", msg, versitygw.ErrBucketPolicyNotPersisted)
+	case errors.Is(err, context.Canceled):
+		return status.Errorf(codes.Canceled, "%s: request canceled", msg)
+	case errors.Is(err, context.DeadlineExceeded):
+		return status.Errorf(codes.DeadlineExceeded, "%s: deadline exceeded", msg)
 	}
 
 	if apiErr, ok := errors.AsType[smithy.APIError](err); ok {
 		switch apiErr.ErrorCode() {
 		case "BucketAlreadyExists":
-			return status.Errorf(codes.AlreadyExists, "%s: %v", msg, err)
+			return status.Errorf(codes.AlreadyExists, "%s: bucket already exists", msg)
 		case "NoSuchBucket":
-			return status.Errorf(codes.NotFound, "%s: %v", msg, err)
+			return status.Errorf(codes.NotFound, "%s: bucket does not exist", msg)
 		case "InvalidBucketName":
-			return status.Errorf(codes.InvalidArgument, "%s: %v", msg, err)
+			return status.Errorf(codes.InvalidArgument, "%s: invalid bucket name", msg)
 		case "BucketNotEmpty":
-			return status.Errorf(codes.FailedPrecondition, "%s: %v", msg, err)
+			return status.Errorf(codes.FailedPrecondition, "%s: bucket is not empty", msg)
 		}
 	}
 
-	if errors.Is(err, context.Canceled) {
-		return status.Errorf(codes.Canceled, "%s: %v", msg, err)
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return status.Errorf(codes.DeadlineExceeded, "%s: %v", msg, err)
-	}
-
-	return status.Errorf(codes.Internal, "%s: %v", msg, err)
+	return status.Errorf(codes.Internal, "%s: operation failed", msg)
 }
 
 func validateBucketName(name string) error {
@@ -133,11 +137,6 @@ func (s *ProvisionerServer) DriverDeleteBucket(ctx context.Context, req *cosi.Dr
 	}
 
 	if err := s.client.DeleteBucket(ctx, req.GetBucketId()); err != nil {
-		if apiErr, ok := errors.AsType[smithy.APIError](err); ok && apiErr.ErrorCode() == "AccessDenied" {
-			if response, ok := errors.AsType[*smithyhttp.ResponseError](err); ok && response.HTTPStatusCode() == http.StatusForbidden {
-				return nil, status.Errorf(codes.FailedPrecondition, "delete bucket: %v", err)
-			}
-		}
 		return nil, mapToGRPCError(err, "delete bucket")
 	}
 
@@ -169,6 +168,14 @@ func (s *ProvisionerServer) DriverGrantBucketAccess(ctx context.Context, req *co
 		return nil, status.Errorf(codes.InvalidArgument, "unsupported authentication_type: %v", req.GetAuthenticationType())
 	}
 
+	mode := versitygw.AccessFull
+	if value, ok := req.GetParameters()["accessMode"]; ok {
+		mode = versitygw.AccessMode(value)
+		if !mode.Valid() {
+			return nil, status.Error(codes.InvalidArgument, "accessMode must be full, read-only, write-only, or read-write")
+		}
+	}
+
 	lock := s.lockBucketAccess(bucketID)
 	defer s.unlockBucketAccess(bucketID, lock)
 
@@ -181,7 +188,7 @@ func (s *ProvisionerServer) DriverGrantBucketAccess(ctx context.Context, req *co
 	created := createErr == nil
 	if !created {
 		if !errors.Is(createErr, auth.ErrUserExists) {
-			return nil, mapToGRPCError(createErr, fmt.Sprintf("create user %q", accountID))
+			return nil, mapToGRPCError(createErr, "create user")
 		}
 		secret, err = s.existingUserSecret(ctx, accountID)
 		if err != nil {
@@ -189,10 +196,10 @@ func (s *ProvisionerServer) DriverGrantBucketAccess(ctx context.Context, req *co
 		}
 	}
 
-	if err := s.client.PutBucketPolicy(ctx, bucketID, accountID); err != nil {
+	if err := s.client.PutBucketPolicy(ctx, bucketID, accountID, mode); err != nil {
 		if created {
 			if cleanupErr := s.client.DeleteUser(context.WithoutCancel(ctx), accountID); cleanupErr != nil {
-				klog.ErrorS(cleanupErr, "Failed to roll back bucket access user", "accountId", accountID)
+				klog.ErrorS(mapToGRPCError(cleanupErr, "delete user"), "Failed to roll back bucket access user", "accountId", accountID)
 			}
 		}
 		return nil, mapToGRPCError(err, "put bucket policy")
@@ -205,7 +212,7 @@ func (s *ProvisionerServer) DriverGrantBucketAccess(ctx context.Context, req *co
 				Secrets: map[string]string{
 					"accessKeyID":     accountID,
 					"accessSecretKey": secret,
-					"endpoint":        s.s3Endpoint,
+					"endpoint":        s.s3AdvertisedEndpoint,
 					"region":          s.region,
 				},
 			},
@@ -216,6 +223,9 @@ func (s *ProvisionerServer) DriverGrantBucketAccess(ctx context.Context, req *co
 func (s *ProvisionerServer) existingUserSecret(ctx context.Context, accountID string) (string, error) {
 	users, err := s.client.ListUsers(ctx)
 	if err != nil {
+		if errors.Is(err, versitygw.ErrGatewayAuth) {
+			return "", mapToGRPCError(err, "list users")
+		}
 		return "", status.Errorf(codes.FailedPrecondition, "cannot verify existing account %q: list users failed", accountID)
 	}
 	for i := range users {
@@ -247,12 +257,17 @@ func (s *ProvisionerServer) DriverRevokeBucketAccess(ctx context.Context, req *c
 	lock := s.lockBucketAccess(bucketID)
 	defer s.unlockBucketAccess(bucketID, lock)
 
-	if err := s.client.RemoveBucketPolicyPrincipal(ctx, bucketID, accountID); err != nil {
-		return nil, mapToGRPCError(err, "remove bucket policy principal")
+	policyErr := s.client.RemoveBucketPolicyPrincipal(ctx, bucketID, accountID)
+	if policyErr != nil && !errors.Is(policyErr, versitygw.ErrPolicyTooLarge) {
+		return nil, mapToGRPCError(policyErr, "remove bucket policy principal")
 	}
 
 	if err := s.client.DeleteUser(ctx, accountID); err != nil {
-		return nil, mapToGRPCError(err, fmt.Sprintf("delete user %q", accountID))
+		return nil, mapToGRPCError(err, "delete user")
+	}
+	if policyErr != nil {
+		// Disable the credentials now; let COSI retry the policy edit.
+		return nil, mapToGRPCError(policyErr, "remove bucket policy principal")
 	}
 
 	return &cosi.DriverRevokeBucketAccessResponse{}, nil

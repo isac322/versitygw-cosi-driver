@@ -7,8 +7,8 @@ import (
 	"net"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
+	"time"
 
 	_ "github.com/KimMachineGun/automemlimit"
 	"google.golang.org/grpc"
@@ -24,9 +24,10 @@ import (
 func main() {
 	var cfg config.Config
 
-	flag.StringVar(&cfg.Endpoint, "endpoint", "/var/lib/cosi/cosi.sock", "Path to the COSI Unix socket")
+	flag.StringVar(&cfg.Endpoint, "endpoint", envOrDefault("COSI_ENDPOINT", config.DefaultEndpoint), "Path to the COSI Unix socket")
 	flag.StringVar(&cfg.DriverName, "driver-name", envOrDefault("DRIVER_NAME", ""), "COSI driver name (required)")
 	flag.StringVar(&cfg.S3Endpoint, "versitygw-s3-endpoint", envOrDefault("VERSITYGW_S3_ENDPOINT", "http://localhost:7070"), "versitygw S3 API endpoint URL")
+	flag.StringVar(&cfg.S3AdvertisedEndpoint, "versitygw-s3-advertised-endpoint", envOrDefault("VERSITYGW_S3_ADVERTISED_ENDPOINT", ""), "S3 endpoint returned to bucket consumers (defaults to the S3 API endpoint)")
 	flag.StringVar(&cfg.AdminEndpoint, "versitygw-admin-endpoint", envOrDefault("VERSITYGW_ADMIN_ENDPOINT", "http://localhost:7071"), "versitygw Admin API endpoint URL")
 	flag.StringVar(&cfg.AdminAccessKey, "admin-access", envOrDefault("VERSITYGW_ADMIN_ACCESS", ""), "versitygw admin access key")
 	flag.StringVar(&cfg.AdminSecretKey, "admin-secret", envOrDefault("VERSITYGW_ADMIN_SECRET", ""), "versitygw admin secret key")
@@ -42,36 +43,60 @@ func main() {
 
 	client := versitygw.NewClientWithRegion(cfg.S3Endpoint, cfg.AdminEndpoint, cfg.AdminAccessKey, cfg.AdminSecretKey, cfg.Region)
 
-	// Remove existing socket file if present
-	socketPath := strings.TrimPrefix(cfg.Endpoint, "unix://")
-	if err := os.Remove(socketPath); err != nil && !os.IsNotExist(err) {
-		klog.Fatalf("Failed to remove existing socket: %v", err)
+	socketPath, err := config.PrepareUnixSocket(cfg.Endpoint)
+	if err != nil {
+		klog.Fatalf("Failed to prepare COSI socket: %v", err)
 	}
 
 	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", socketPath)
 	if err != nil {
 		klog.Fatalf("Failed to listen on %s: %v", socketPath, err)
 	}
+	defer listener.Close()
 
-	server := grpc.NewServer()
+	server := newGRPCServer()
 	cosi.RegisterIdentityServer(server, driver.NewIdentityServer(cfg.DriverName))
-	cosi.RegisterProvisionerServer(server, driver.NewProvisionerServer(client, cfg.S3Endpoint, cfg.Region))
+	cosi.RegisterProvisionerServer(server, driver.NewProvisionerServer(client, cfg.S3AdvertisedEndpoint, cfg.Region))
 
-	// Graceful shutdown
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		sig := <-sigCh
-		klog.InfoS("Received signal, shutting down", "signal", sig)
-		server.GracefulStop()
-	}()
+	defer signal.Stop(sigCh)
 
 	v := version.Get()
 	klog.InfoS("Starting versitygw COSI driver",
 		"version", v.Version, "go", v.GoVersion, "commit", v.Commit, "commitTime", v.CommitTime, "modified", v.Modified,
-		"socket", socketPath, "s3Endpoint", cfg.S3Endpoint, "adminEndpoint", cfg.AdminEndpoint)
-	if err := server.Serve(listener); err != nil {
-		klog.Fatalf("Failed to serve: %v", err)
+		"socket", socketPath)
+
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- server.Serve(listener) }()
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			klog.Fatalf("Failed to serve: %v", err)
+		}
+	case sig := <-sigCh:
+		klog.InfoS("Received signal, shutting down", "signal", sig)
+		stopServer(server, 15*time.Second)
+	}
+}
+
+func newGRPCServer() *grpc.Server {
+	// Stop waits for accepted connections to finish their HTTP/2 handshakes.
+	return grpc.NewServer(grpc.ConnectionTimeout(5 * time.Second))
+}
+
+func stopServer(server *grpc.Server, timeout time.Duration) {
+	stopped := make(chan struct{})
+	go func() {
+		server.GracefulStop()
+		close(stopped)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-stopped:
+	case <-timer.C:
+		server.Stop()
 	}
 }
 

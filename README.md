@@ -130,6 +130,7 @@ Key parameters are listed below. See [`values.yaml`](deploy/helm/versitygw-cosi-
 |-----------|-------------|---------|
 | `driver.name` | COSI driver name (required) | `""` |
 | `versitygw.s3Endpoint` | VersityGW S3 API endpoint | derived from `serviceName` |
+| `versitygw.s3AdvertisedEndpoint` | S3 endpoint returned to bucket consumers | effective `s3Endpoint` |
 | `versitygw.adminEndpoint` | VersityGW Admin API endpoint | derived from `serviceName` |
 | `versitygw.region` | S3 region | `us-east-1` |
 | `versitygw.credentials.secretName` | Admin credentials Secret name | `versitygw-root-credentials` |
@@ -143,12 +144,47 @@ Key parameters are listed below. See [`values.yaml`](deploy/helm/versitygw-cosi-
 
 | Variable | Description |
 |----------|-------------|
+| `COSI_ENDPOINT` | Unix socket path; overridden by `--endpoint` (default: `/var/lib/cosi/cosi.sock`) |
 | `DRIVER_NAME` | COSI driver name (required) |
-| `VERSITYGW_S3_ENDPOINT` | VersityGW S3 API endpoint URL |
+| `VERSITYGW_S3_ENDPOINT` | VersityGW S3 API endpoint URL used by the driver |
+| `VERSITYGW_S3_ADVERTISED_ENDPOINT` | S3 endpoint written to credentials; overridden by `--versitygw-s3-advertised-endpoint` (defaults to `VERSITYGW_S3_ENDPOINT`) |
 | `VERSITYGW_ADMIN_ENDPOINT` | VersityGW Admin API endpoint URL |
 | `VERSITYGW_ADMIN_ACCESS` | Admin access key |
 | `VERSITYGW_ADMIN_SECRET` | Admin secret key |
 | `VERSITYGW_REGION` | S3 region (default: `us-east-1`) |
+
+### Endpoint for bucket consumers
+
+The driver uses `VERSITYGW_S3_ENDPOINT` for management requests. Bucket
+consumers use the `endpoint` in their credentials Secret. If workloads are in
+a different namespace from VersityGW, a short Service name such as
+`versitygw` may not resolve. Set `versitygw.s3AdvertisedEndpoint` to a qualified
+Service URL such as `http://versitygw.storage.svc.cluster.local:7070` (replace
+`storage` and `cluster.local` with your namespace and cluster domain), or a
+URL reachable from the workloads. If the driver is also in a different
+namespace, configure its S3 and Admin endpoints with qualified Service names
+as well. Gateway URLs accept only HTTP or HTTPS and cannot include userinfo,
+queries, or fragments.
+
+### Bucket access permissions
+
+The default v1alpha1 `full` grant gives the account `s3:*` on the bucket and
+its objects. Use it only for workloads you trust to manage the bucket,
+including changing its policy or deleting the bucket. To limit the driver's
+grant to object data operations, set `parameters.accessMode` in the
+`BucketAccessClass` (Helm: `bucketAccessClass.parameters.accessMode`):
+
+| Mode | Permissions granted by the driver |
+|------|-----------------------------------|
+| `full` (default) | All S3 actions on the bucket and its objects. |
+| `read-only` | Get objects and object versions, list objects and versions, and get the bucket location. |
+| `write-only` | Put and delete objects, abort multipart uploads, and list multipart uploads and their parts. |
+| `read-write` | Both scoped presets above. |
+
+The scoped presets do not grant bucket deletion or changes to bucket policies
+or ACLs. They do not override access granted by other policy statements or
+ACLs. To change an existing workload's permissions or rotate its credentials,
+use a [replacement BucketAccess](docs/credential-rotation.md).
 
 ## Architecture
 
