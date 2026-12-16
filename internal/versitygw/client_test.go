@@ -125,13 +125,13 @@ func TestBucketErrorMapping(t *testing.T) {
 		{name: "create_foreign", call: (*Client).CreateBucket, status: http.StatusConflict, code: "BucketAlreadyExists", want: ErrBucketAlreadyExists},
 		{name: "create_invalid", call: (*Client).CreateBucket, status: http.StatusBadRequest, code: "InvalidBucketName", wantErr: true},
 		{name: "head_missing", call: (*Client).HeadBucket, status: http.StatusNotFound, want: ErrNoSuchBucket},
-		{name: "head_forbidden", call: (*Client).HeadBucket, status: http.StatusForbidden, wantErr: true},
+		{name: "head_forbidden", call: (*Client).HeadBucket, status: http.StatusForbidden, want: ErrPermissionDenied},
 		{name: "delete_missing", call: (*Client).DeleteBucket, status: http.StatusNotFound, code: "NoSuchBucket"},
 		{name: "delete_not_found", call: (*Client).DeleteBucket, status: http.StatusNotFound, code: "NotFound"},
 		{name: "delete_bare_404", call: (*Client).DeleteBucket, status: http.StatusNotFound},
 		{name: "delete_nonempty", call: (*Client).DeleteBucket, status: http.StatusConflict, code: "BucketNotEmpty", want: ErrBucketNotEmpty},
-		{name: "delete_owner_mismatch", call: (*Client).DeleteBucket, status: http.StatusForbidden, code: "AccessDenied", want: ErrBucketOwnerMismatch},
-		{name: "delete_bare_403", call: (*Client).DeleteBucket, status: http.StatusForbidden, want: ErrBucketOwnerMismatch},
+		{name: "delete_owner_mismatch", call: (*Client).DeleteBucket, status: http.StatusForbidden, code: "AccessDenied", want: ErrPermissionDenied},
+		{name: "delete_bare_403", call: (*Client).DeleteBucket, status: http.StatusForbidden, want: ErrPermissionDenied},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -167,6 +167,48 @@ func TestBucketErrorMapping(t *testing.T) {
 			}
 			require.Len(t, owners, 1)
 			require.Equal(t, wantOwner, <-owners)
+		})
+	}
+}
+
+func TestS3CredentialAndPermissionErrors(t *testing.T) {
+	t.Parallel()
+
+	const bucket = "test-bucket"
+	for name, call := range map[string]func(*Client, context.Context) error{
+		"create": func(c *Client, ctx context.Context) error { return c.CreateBucket(ctx, bucket) },
+		"delete": func(c *Client, ctx context.Context) error { return c.DeleteBucket(ctx, bucket) },
+		"get policy": func(c *Client, ctx context.Context) error {
+			_, err := c.getBucketPolicy(ctx, bucket)
+			return err
+		},
+		"put policy":    func(c *Client, ctx context.Context) error { return c.putBucketPolicy(ctx, bucket, "{}") },
+		"delete policy": func(c *Client, ctx context.Context) error { return c.deleteBucketPolicy(ctx, bucket) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			for _, tt := range []struct {
+				name, code string
+				status     int
+				want       error
+			}{
+				{"unknown key", "InvalidAccessKeyId", http.StatusForbidden, ErrGatewayAuth},
+				{"invalid signature", "SignatureDoesNotMatch", http.StatusForbidden, ErrGatewayAuth},
+				{"invalid token", "InvalidToken", http.StatusBadRequest, ErrGatewayAuth},
+				{"expired token", "ExpiredToken", http.StatusBadRequest, ErrGatewayAuth},
+				{"access denied", "AccessDenied", http.StatusForbidden, ErrPermissionDenied},
+				{"bare forbidden", "", http.StatusForbidden, ErrPermissionDenied},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					t.Parallel()
+
+					client := newTestS3Client(t, func(w http.ResponseWriter, _ *http.Request) {
+						writeS3Error(w, tt.status, tt.code, "gateway response")
+					})
+					require.ErrorIs(t, call(client, t.Context()), tt.want)
+				})
+			}
 		})
 	}
 }

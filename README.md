@@ -16,7 +16,7 @@ This driver implements COSI for [VersityGW](https://github.com/versity/versitygw
 
 A `BucketClaim` provisions a bucket or binds to an existing one. A `BucketAccess` provisions an IAM user with a scoped policy for one or more claimed buckets and writes the connection details and credentials to Kubernetes Secrets. Multiple apps can share a bucket without sharing credentials.
 
-Deleting a `BucketAccess` revokes that user's credentials. Deleting a claim for an empty bucket removes the bucket under the `Delete` policy or leaves it in place under `Retain`.
+Deleting a `BucketAccess` revokes that user's credentials. To rotate credentials without interrupting access, [create a replacement `BucketAccess`](docs/credential-rotation.md) before deleting the old one. Deleting a claim for an empty bucket removes the bucket under the `Delete` policy or leaves it in place under `Retain`.
 
 ## Compatibility
 
@@ -163,7 +163,7 @@ Use `Provisioned=True` to check access readiness with this sidecar build. The si
 | `BUCKET_NAME` | S3 bucket name |
 | `AWS_ENDPOINT_URL` | VersityGW S3 endpoint |
 | `AWS_DEFAULT_REGION` | S3 region |
-| `AWS_S3_ADDRESSING_STYLE` | `path` |
+| `AWS_S3_ADDRESSING_STYLE` | `path` (default) or `virtual` |
 | `AWS_ACCESS_KEY_ID` | Provisioned IAM user's access key ID |
 | `AWS_SECRET_ACCESS_KEY` | Provisioned IAM user's secret access key |
 
@@ -175,7 +175,7 @@ envFrom:
       name: my-bucket-credentials
 ```
 
-Configure the S3 client for path-style addressing. For example, with the AWS CLI run `aws configure set default.s3.addressing_style "$AWS_S3_ADDRESSING_STYLE"`; the CLI does not apply the environment variable on its own.
+Configure the S3 client to use the advertised addressing style. For example, with the AWS CLI run `aws configure set default.s3.addressing_style "$AWS_S3_ADDRESSING_STYLE"`; the CLI does not apply the environment variable on its own.
 
 To access multiple buckets with one grant, add one `bucketClaims` entry and a unique `accessSecretName` per claim. The Secrets share one key pair and carry different bucket names. Mount them separately instead of merging their environment variables.
 
@@ -200,7 +200,9 @@ Key parameters are listed below. See [`values.yaml`](deploy/helm/versitygw-cosi-
 | Parameter | Description | Default |
 |-----------|-------------|---------|
 | `driver.name` | COSI driver name (required) | `""` |
-| `versitygw.s3Endpoint` | VersityGW S3 API endpoint | derived from `serviceName` |
+| `versitygw.s3Endpoint` | VersityGW S3 API endpoint used by the driver | derived from `serviceName` |
+| `versitygw.s3AdvertisedEndpoint` | S3 endpoint written to workload Secrets | `versitygw.s3Endpoint` |
+| `versitygw.s3AddressingStyle` | S3 addressing style advertised to workloads | `path` |
 | `versitygw.adminEndpoint` | VersityGW Admin API endpoint | derived from `serviceName` |
 | `versitygw.region` | S3 region | `us-east-1` |
 | `versitygw.credentials.secretName` | Admin credentials Secret name | `versitygw-root-credentials` |
@@ -219,11 +221,18 @@ Sidecar leader election is off by default. If you add `--leader-elect` to its ar
 | Variable | Description |
 |----------|-------------|
 | `DRIVER_NAME` | COSI driver name (required) |
-| `VERSITYGW_S3_ENDPOINT` | VersityGW S3 API endpoint URL |
+| `COSI_ENDPOINT` | Shared driver/sidecar Unix socket (default: `unix:///var/lib/cosi/cosi.sock`) |
+| `VERSITYGW_S3_ENDPOINT` | VersityGW S3 API endpoint used by the driver |
+| `VERSITYGW_S3_ADVERTISED_ENDPOINT` | S3 endpoint written to workload Secrets (defaults to `VERSITYGW_S3_ENDPOINT`) |
+| `VERSITYGW_S3_ADDRESSING_STYLE` | Addressing style advertised to workloads: `path` (default) or `virtual` |
 | `VERSITYGW_ADMIN_ENDPOINT` | VersityGW Admin API endpoint URL |
 | `VERSITYGW_ADMIN_ACCESS` | Admin access key |
 | `VERSITYGW_ADMIN_SECRET` | Admin secret key |
 | `VERSITYGW_REGION` | S3 region (default: `us-east-1`) |
+
+Set the advertised endpoint to a name that workloads can resolve. For a Kubernetes Service accessed from other namespaces, use its fully qualified name, for example `http://versitygw.storage.svc.cluster.local:7070`. Adjust the suffix if your cluster uses a different DNS domain.
+
+Virtual-hosted addressing requires an advertised DNS hostname without a path prefix and a gateway that serves `<bucket>.<hostname>`. Configure DNS and, for HTTPS, a certificate that covers those bucket hostnames. The driver's own S3 requests always use path-style addressing at `VERSITYGW_S3_ENDPOINT`. The advertised endpoint and region each have a 128-byte limit.
 
 ## Architecture
 

@@ -10,6 +10,7 @@ import (
 // validConfig returns a Config with all required fields set to valid values.
 func validConfig() Config {
 	return Config{
+		Endpoint:       "unix:///var/lib/cosi/cosi.sock",
 		DriverName:     "versitygw.cosi.dev",
 		S3Endpoint:     "https://s3.example.com",
 		AdminEndpoint:  "https://admin.example.com",

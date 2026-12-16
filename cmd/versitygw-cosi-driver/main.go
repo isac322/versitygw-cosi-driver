@@ -7,8 +7,8 @@ import (
 	"net"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
+	"time"
 
 	_ "github.com/KimMachineGun/automemlimit"
 	"google.golang.org/grpc"
@@ -27,6 +27,8 @@ func main() {
 	flag.StringVar(&cfg.Endpoint, "endpoint", envOrDefault("COSI_ENDPOINT", "unix:///var/lib/cosi/cosi.sock"), "Path or unix:// URL for the COSI Unix socket")
 	flag.StringVar(&cfg.DriverName, "driver-name", envOrDefault("DRIVER_NAME", ""), "COSI driver name (required)")
 	flag.StringVar(&cfg.S3Endpoint, "versitygw-s3-endpoint", envOrDefault("VERSITYGW_S3_ENDPOINT", "http://localhost:7070"), "versitygw S3 API endpoint URL")
+	flag.StringVar(&cfg.S3AdvertisedEndpoint, "versitygw-s3-advertised-endpoint", envOrDefault("VERSITYGW_S3_ADVERTISED_ENDPOINT", ""), "S3 endpoint URL advertised to workloads (defaults to the S3 API endpoint)")
+	flag.StringVar(&cfg.S3AddressingStyle, "versitygw-s3-addressing-style", envOrDefault("VERSITYGW_S3_ADDRESSING_STYLE", ""), "S3 addressing style advertised to workloads (path or virtual; defaults to path)")
 	flag.StringVar(&cfg.AdminEndpoint, "versitygw-admin-endpoint", envOrDefault("VERSITYGW_ADMIN_ENDPOINT", "http://localhost:7071"), "versitygw Admin API endpoint URL")
 	flag.StringVar(&cfg.AdminAccessKey, "admin-access", envOrDefault("VERSITYGW_ADMIN_ACCESS", ""), "versitygw admin access key")
 	flag.StringVar(&cfg.AdminSecretKey, "admin-secret", envOrDefault("VERSITYGW_ADMIN_SECRET", ""), "versitygw admin secret key")
@@ -42,10 +44,9 @@ func main() {
 
 	client := versitygw.NewClientWithRegion(cfg.S3Endpoint, cfg.AdminEndpoint, cfg.AdminAccessKey, cfg.AdminSecretKey, cfg.Region)
 
-	// Remove existing socket file if present
-	socketPath := strings.TrimPrefix(cfg.Endpoint, "unix://")
-	if err := os.Remove(socketPath); err != nil && !os.IsNotExist(err) {
-		klog.Fatalf("Failed to remove existing socket: %v", err)
+	socketPath, err := config.PrepareUnixSocket(cfg.Endpoint)
+	if err != nil {
+		klog.Fatalf("Failed to prepare socket: %v", err)
 	}
 
 	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", socketPath)
@@ -55,15 +56,18 @@ func main() {
 
 	server := grpc.NewServer()
 	cosi.RegisterIdentityServer(server, driver.NewIdentityServer(cfg.DriverName))
-	cosi.RegisterProvisionerServer(server, driver.NewProvisionerServer(client, cfg.S3Endpoint, cfg.Region))
+	style := cosi.S3AddressingStyle_PATH
+	if cfg.S3AddressingStyle == "virtual" {
+		style = cosi.S3AddressingStyle_VIRTUAL
+	}
+	cosi.RegisterProvisionerServer(server, driver.NewProvisionerServerWithAddressing(client, cfg.S3AdvertisedEndpoint, cfg.Region, style))
 
-	// Graceful shutdown
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	signalCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
 	go func() {
-		sig := <-sigCh
-		klog.InfoS("Received signal, shutting down", "signal", sig)
-		server.GracefulStop()
+		<-signalCtx.Done()
+		klog.InfoS("Received shutdown signal")
+		stopGRPCServer(server, 15*time.Second)
 	}()
 
 	v := version.Get()
@@ -72,6 +76,22 @@ func main() {
 		"socket", socketPath, "s3Endpoint", cfg.S3Endpoint, "adminEndpoint", cfg.AdminEndpoint)
 	if err := server.Serve(listener); err != nil {
 		klog.Fatalf("Failed to serve: %v", err)
+	}
+}
+
+func stopGRPCServer(server *grpc.Server, timeout time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		server.GracefulStop()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		klog.InfoS("Graceful shutdown timed out; stopping gRPC server")
+		server.Stop()
 	}
 }
 

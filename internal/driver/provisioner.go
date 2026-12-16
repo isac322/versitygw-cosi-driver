@@ -12,6 +12,7 @@ import (
 	"github.com/versity/versitygw/auth"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
 	"k8s.io/klog/v2"
 	cosi "sigs.k8s.io/container-object-storage-interface/proto"
 
@@ -28,9 +29,10 @@ type accountLock struct {
 type ProvisionerServer struct {
 	cosi.UnimplementedProvisionerServer
 
-	client     *versitygw.Client
-	s3Endpoint string
-	region     string
+	client             *versitygw.Client
+	advertisedEndpoint string
+	region             string
+	addressingStyle    cosi.S3AddressingStyle_Style
 
 	accountLocksMu sync.Mutex
 	accountLocks   map[string]*accountLock
@@ -38,10 +40,15 @@ type ProvisionerServer struct {
 
 // NewProvisionerServer creates a server that advertises s3Endpoint and region to bucket consumers.
 func NewProvisionerServer(client *versitygw.Client, s3Endpoint, region string) *ProvisionerServer {
+	return NewProvisionerServerWithAddressing(client, s3Endpoint, region, cosi.S3AddressingStyle_PATH)
+}
+
+// NewProvisionerServerWithAddressing configures the S3 connection details advertised to workloads.
+func NewProvisionerServerWithAddressing(client *versitygw.Client, advertisedEndpoint, region string, style cosi.S3AddressingStyle_Style) *ProvisionerServer {
 	if region == "" {
 		region = config.DefaultRegion
 	}
-	return &ProvisionerServer{client: client, s3Endpoint: s3Endpoint, region: region}
+	return &ProvisionerServer{client: client, advertisedEndpoint: advertisedEndpoint, region: region, addressingStyle: style}
 }
 
 // Hold the account lock before acquiring any bucket policy locks.
@@ -80,7 +87,7 @@ func (s *ProvisionerServer) DriverCreateBucket(ctx context.Context, req *cosi.Dr
 	klog.FromContext(ctx).V(4).Info("DriverCreateBucket", "bucketId", bucket)
 
 	if err := s.client.CreateBucket(ctx, bucket); err != nil {
-		return nil, bucketRPCError(err, "create bucket", bucket)
+		return nil, bucketRPCError(ctx, err, "create bucket", bucket)
 	}
 	return &cosi.DriverCreateBucketResponse{BucketInfo: s.bucketInfo(bucket)}, nil
 }
@@ -92,7 +99,7 @@ func (s *ProvisionerServer) DriverGetBucket(ctx context.Context, req *cosi.Drive
 		return nil, err
 	}
 	if err := s.client.HeadBucket(ctx, bucket); err != nil {
-		return nil, bucketRPCError(err, "get bucket", bucket)
+		return nil, bucketRPCError(ctx, err, "get bucket", bucket)
 	}
 	return &cosi.DriverGetBucketResponse{BucketInfo: s.bucketInfo(bucket)}, nil
 }
@@ -106,7 +113,7 @@ func (s *ProvisionerServer) DriverDeleteBucket(ctx context.Context, req *cosi.Dr
 	klog.FromContext(ctx).V(4).Info("DriverDeleteBucket", "bucketId", bucket)
 
 	if err := s.client.DeleteBucket(ctx, bucket); err != nil && !errors.Is(err, versitygw.ErrNoSuchBucket) {
-		return nil, bucketRPCError(err, "delete bucket", bucket)
+		return nil, bucketRPCError(ctx, err, "delete bucket", bucket)
 	}
 	return &cosi.DriverDeleteBucketResponse{}, nil
 }
@@ -132,7 +139,7 @@ func (s *ProvisionerServer) DriverGrantBucketAccess(ctx context.Context, req *co
 	for _, bucket := range buckets {
 		id := bucket.GetBucketId()
 		if err := s.client.HeadBucket(ctx, id); err != nil {
-			return nil, bucketRPCError(err, "get bucket before grant", id)
+			return nil, bucketRPCError(ctx, err, "get bucket before grant", id)
 		}
 	}
 
@@ -153,7 +160,7 @@ func (s *ProvisionerServer) DriverGrantBucketAccess(ctx context.Context, req *co
 			if created && !persistedAny && canRollbackAccessAccount(err) {
 				s.rollbackAccessAccount(ctx, accountID)
 			}
-			return nil, bucketRPCError(err, "set access statement", id)
+			return nil, bucketRPCError(ctx, err, "set access statement", id)
 		}
 		persistedAny = persistedAny || len(actions) > 0
 		granted = append(granted, &cosi.DriverGrantBucketAccessResponse_AccessGrantedBucket{
@@ -176,13 +183,29 @@ func (s *ProvisionerServer) DriverRevokeBucketAccess(ctx context.Context, req *c
 	if err := validateAccountID(accountID); err != nil {
 		return nil, err
 	}
+	if err := validateProtocol(req.GetProtocol()); err != nil {
+		return nil, err
+	}
+	if err := validateAuthenticationType(req.GetAuthenticationType()); err != nil {
+		return nil, err
+	}
 	buckets := req.GetBuckets()
+	if len(buckets) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "at least one bucket is required")
+	}
+	seen := make(map[string]struct{}, len(buckets))
+	bucketIDs := make([]string, 0, len(buckets))
 	for _, bucket := range buckets {
-		if err := validateBucketName(bucket.GetBucketId()); err != nil {
+		id := bucket.GetBucketId()
+		if err := validateBucketName(id); err != nil {
 			return nil, err
 		}
+		if _, exists := seen[id]; !exists {
+			seen[id] = struct{}{}
+			bucketIDs = append(bucketIDs, id)
+		}
 	}
-	klog.FromContext(ctx).V(4).Info("DriverRevokeBucketAccess", "buckets", len(buckets))
+	klog.FromContext(ctx).V(4).Info("DriverRevokeBucketAccess", "buckets", len(bucketIDs))
 
 	lock := s.lockAccount(accountID)
 	defer s.unlockAccount(accountID, lock)
@@ -199,10 +222,9 @@ func (s *ProvisionerServer) DriverRevokeBucketAccess(ctx context.Context, req *c
 		}
 	}
 
-	for _, bucket := range buckets {
-		id := bucket.GetBucketId()
+	for _, id := range bucketIDs {
 		if err := s.client.RemoveAccessStatement(ctx, id, accountID); err != nil && !errors.Is(err, versitygw.ErrNoSuchBucket) {
-			return nil, bucketRPCError(err, "remove access statement", id)
+			return nil, bucketRPCError(ctx, err, "remove access statement", id)
 		}
 	}
 	if !absent {
@@ -216,9 +238,9 @@ func (s *ProvisionerServer) DriverRevokeBucketAccess(ctx context.Context, req *c
 func (s *ProvisionerServer) bucketInfo(bucket string) *cosi.BucketInfo {
 	return &cosi.BucketInfo{S3: &cosi.S3BucketInfo{
 		BucketName:      bucket,
-		Endpoint:        s.s3Endpoint,
+		Endpoint:        s.advertisedEndpoint,
 		Region:          s.region,
-		AddressingStyle: &cosi.S3AddressingStyle{Style: cosi.S3AddressingStyle_PATH},
+		AddressingStyle: &cosi.S3AddressingStyle{Style: s.addressingStyle},
 	}}
 }
 
@@ -256,6 +278,7 @@ func canRollbackAccessAccount(err error) bool {
 	return errors.Is(err, versitygw.ErrPolicyNotPersisted) ||
 		errors.Is(err, versitygw.ErrInvalidPolicy) ||
 		errors.Is(err, versitygw.ErrPolicyTooLarge) ||
+		errors.Is(err, versitygw.ErrPolicyStatementConflict) ||
 		errors.Is(err, versitygw.ErrNoSuchBucket)
 }
 
@@ -309,14 +332,68 @@ func validateAuthenticationType(authentication *cosi.AuthenticationType) error {
 }
 
 func validateParameters(parameters map[string]string) error {
+	if err := validateParametersSize(parameters); err != nil {
+		return err
+	}
 	if len(parameters) != 0 {
 		return status.Error(codes.InvalidArgument, "this driver does not accept parameters")
 	}
 	return nil
 }
 
-func bucketRPCError(err error, operation, bucket string) error {
-	return status.Errorf(backendCode(err), "%s %q: %v", operation, bucket, err)
+func validateParametersSize(parameters map[string]string) error {
+	const maxBytes = 4096
+	size := 0
+	for key, value := range parameters {
+		// A map entry always encodes both string fields, even when empty.
+		entry := protowire.SizeTag(1) + protowire.SizeBytes(len(key)) +
+			protowire.SizeTag(2) + protowire.SizeBytes(len(value))
+		size += protowire.SizeTag(1) + protowire.SizeBytes(entry) // Parameters uses a one-byte tag in each RPC.
+		if size > maxBytes {
+			return status.Error(codes.InvalidArgument, "parameters must encode to no more than 4096 bytes")
+		}
+	}
+	return nil
+}
+
+func bucketRPCError(ctx context.Context, err error, operation, bucket string) error {
+	code, message := bucketErrorDetails(err)
+	// Backend XML and transport errors can contain credentials. Log only typed details.
+	klog.FromContext(ctx).V(4).Info("S3 operation failed", "operation", operation, "bucketId", bucket, "code", code, "reason", message)
+	return status.Error(code, operation+": "+message)
+}
+
+func bucketErrorDetails(err error) (code codes.Code, message string) {
+	switch {
+	case errors.Is(err, versitygw.ErrBucketAlreadyExists):
+		return codes.AlreadyExists, "bucket already exists"
+	case errors.Is(err, versitygw.ErrNoSuchBucket):
+		return codes.NotFound, "bucket does not exist"
+	case errors.Is(err, versitygw.ErrBucketNotEmpty):
+		return codes.FailedPrecondition, "bucket is not empty"
+	case errors.Is(err, versitygw.ErrPolicyVerification):
+		return backendCode(err), "could not verify bucket policy after writing it"
+	case errors.Is(err, versitygw.ErrPolicyNotPersisted):
+		return codes.FailedPrecondition, "gateway did not persist bucket policy"
+	case errors.Is(err, versitygw.ErrPolicyStatementConflict):
+		return codes.AlreadyExists, "bucket policy statement with matching SID is not owned by the driver"
+	case errors.Is(err, versitygw.ErrInvalidPolicy):
+		return codes.Internal, "invalid bucket policy"
+	case errors.Is(err, versitygw.ErrPolicyTooLarge):
+		return codes.ResourceExhausted, "bucket policy exceeds size limit"
+	case errors.Is(err, versitygw.ErrGatewayAuth):
+		return codes.FailedPrecondition, "gateway rejected configured credentials"
+	case errors.Is(err, versitygw.ErrPermissionDenied):
+		return codes.PermissionDenied, "permission denied"
+	case errors.Is(err, context.Canceled):
+		return codes.Canceled, "request canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return codes.DeadlineExceeded, "request deadline exceeded"
+	}
+	if apiErr, ok := errors.AsType[smithy.APIError](err); ok && apiErr.ErrorCode() == "InvalidBucketName" {
+		return codes.InvalidArgument, "invalid bucket name"
+	}
+	return codes.Internal, "VersityGW S3 request failed"
 }
 
 func adminRPCError(err error, operation string) error {
@@ -326,23 +403,19 @@ func adminRPCError(err error, operation string) error {
 
 func backendCode(err error) codes.Code {
 	switch {
-	case errors.Is(err, versitygw.ErrBucketAlreadyExists), errors.Is(err, auth.ErrUserExists):
+	case errors.Is(err, auth.ErrUserExists):
 		return codes.AlreadyExists
-	case errors.Is(err, versitygw.ErrNoSuchBucket), errors.Is(err, auth.ErrNoSuchUser):
+	case errors.Is(err, auth.ErrNoSuchUser):
 		return codes.NotFound
-	case errors.Is(err, versitygw.ErrBucketNotEmpty), errors.Is(err, versitygw.ErrPolicyNotPersisted):
+	case errors.Is(err, versitygw.ErrPolicyNotPersisted), errors.Is(err, versitygw.ErrGatewayAuth):
 		return codes.FailedPrecondition
-	case errors.Is(err, versitygw.ErrBucketOwnerMismatch):
-		return codes.InvalidArgument
-	case errors.Is(err, versitygw.ErrPolicyTooLarge):
-		return codes.ResourceExhausted
+	case errors.Is(err, versitygw.ErrPermissionDenied):
+		return codes.PermissionDenied
 	case errors.Is(err, context.Canceled):
 		return codes.Canceled
 	case errors.Is(err, context.DeadlineExceeded):
 		return codes.DeadlineExceeded
+	default:
+		return codes.Internal
 	}
-	if apiErr, ok := errors.AsType[smithy.APIError](err); ok && apiErr.ErrorCode() == "InvalidBucketName" {
-		return codes.InvalidArgument
-	}
-	return codes.Internal
 }

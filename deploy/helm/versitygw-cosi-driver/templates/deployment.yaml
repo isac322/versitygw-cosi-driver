@@ -37,13 +37,17 @@ spec:
           imagePullPolicy: {{ .Values.driver.image.pullPolicy }}
           securityContext:
             {{- toYaml .Values.driver.securityContext | nindent 12 }}
-          args:
-            - "--endpoint=/var/lib/cosi/cosi.sock"
           env:
+            - name: COSI_ENDPOINT
+              value: "unix:///var/lib/cosi/cosi.sock"
             - name: DRIVER_NAME
               value: {{ include "versitygw-cosi-driver.driverName" . | quote }}
             - name: VERSITYGW_S3_ENDPOINT
               value: {{ include "versitygw-cosi-driver.s3Endpoint" . | quote }}
+            - name: VERSITYGW_S3_ADVERTISED_ENDPOINT
+              value: {{ .Values.versitygw.s3AdvertisedEndpoint | quote }}
+            - name: VERSITYGW_S3_ADDRESSING_STYLE
+              value: {{ .Values.versitygw.s3AddressingStyle | quote }}
             - name: VERSITYGW_ADMIN_ENDPOINT
               value: {{ include "versitygw-cosi-driver.adminEndpoint" . | quote }}
             - name: VERSITYGW_REGION
@@ -73,6 +77,9 @@ spec:
           args:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+          env:
+            - name: COSI_ENDPOINT
+              value: "unix:///var/lib/cosi/cosi.sock"
           volumeMounts:
             - name: socket-dir
               mountPath: /var/lib/cosi

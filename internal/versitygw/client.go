@@ -33,8 +33,10 @@ var (
 	ErrNoSuchBucket = errors.New("bucket does not exist")
 	// ErrBucketNotEmpty reports that the bucket still contains objects.
 	ErrBucketNotEmpty = errors.New("bucket is not empty")
-	// ErrBucketOwnerMismatch reports that the bucket is owned by a different account than the admin access key.
-	ErrBucketOwnerMismatch = errors.New("bucket owner does not match the admin access key")
+	// ErrGatewayAuth reports invalid configured S3 credentials.
+	ErrGatewayAuth = errors.New("versitygw rejected the configured driver credentials")
+	// ErrPermissionDenied reports a denied S3 operation, including failed owner checks.
+	ErrPermissionDenied = errors.New("versitygw denied the requested operation")
 	// ErrPolicyTooLarge reports that a bucket policy exceeds the API size limit.
 	ErrPolicyTooLarge = errors.New("bucket policy exceeds the size limit")
 	// ErrInvalidPolicy reports that the stored bucket policy could not be decoded.
@@ -129,7 +131,7 @@ func (c *Client) CreateBucket(ctx context.Context, name string) error {
 	case "BucketAlreadyExists":
 		return fmt.Errorf("create bucket %q: %w: %w", name, ErrBucketAlreadyExists, err)
 	default:
-		return fmt.Errorf("create bucket %q: %w", name, err)
+		return fmt.Errorf("create bucket %q: %w", name, classifyS3Error(err))
 	}
 }
 
@@ -143,7 +145,7 @@ func (c *Client) HeadBucket(ctx context.Context, name string) error {
 	if code == "NotFound" || code == "NoSuchBucket" || s3StatusCode(err) == http.StatusNotFound {
 		return fmt.Errorf("head bucket %q: %w: %w", name, ErrNoSuchBucket, err)
 	}
-	return fmt.Errorf("head bucket %q: %w", name, err)
+	return fmt.Errorf("head bucket %q: %w", name, classifyS3Error(err))
 }
 
 // DeleteBucket deletes an empty bucket owned by the admin. A missing bucket is a no-op.
@@ -160,16 +162,24 @@ func (c *Client) DeleteBucket(ctx context.Context, name string) error {
 		return nil
 	case "BucketNotEmpty":
 		return fmt.Errorf("delete bucket %q: %w: %w", name, ErrBucketNotEmpty, err)
-	case "AccessDenied":
-		return fmt.Errorf("delete bucket %q: %w: %w", name, ErrBucketOwnerMismatch, err)
 	}
-	switch s3StatusCode(err) {
-	case http.StatusNotFound:
+	if s3StatusCode(err) == http.StatusNotFound {
 		return nil
-	case http.StatusForbidden:
-		return fmt.Errorf("delete bucket %q: %w: %w", name, ErrBucketOwnerMismatch, err)
 	}
-	return fmt.Errorf("delete bucket %q: %w", name, err)
+	return fmt.Errorf("delete bucket %q: %w", name, classifyS3Error(err))
+}
+
+func classifyS3Error(err error) error {
+	switch s3ErrorCode(err) {
+	case "InvalidAccessKeyId", "SignatureDoesNotMatch", "InvalidToken", "ExpiredToken":
+		return fmt.Errorf("%w: %w", ErrGatewayAuth, err)
+	case "AccessDenied":
+		return fmt.Errorf("%w: %w", ErrPermissionDenied, err)
+	}
+	if s3StatusCode(err) == http.StatusForbidden {
+		return fmt.Errorf("%w: %w", ErrPermissionDenied, err)
+	}
+	return err
 }
 
 func s3ErrorCode(err error) string {

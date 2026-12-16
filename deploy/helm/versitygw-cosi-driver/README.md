@@ -68,6 +68,8 @@ Uninstalling removes the chart-managed classes. It does not remove user-created 
 | `sidecar.securityContext` | object | see `values.yaml` | Security context for sidecar container |
 | `versitygw.serviceName` | string | `versitygw` | VersityGW service name for endpoint derivation |
 | `versitygw.s3Endpoint` | string | `""` | S3 API endpoint (derived from serviceName if empty) |
+| `versitygw.s3AdvertisedEndpoint` | string | `""` | S3 endpoint written to workload Secrets (uses the S3 API endpoint if empty) |
+| `versitygw.s3AddressingStyle` | string | `path` | S3 addressing style written to workload Secrets (`path` or `virtual`) |
 | `versitygw.s3Port` | int | `7070` | S3 API port (used when s3Endpoint is empty) |
 | `versitygw.adminEndpoint` | string | `""` | Admin API endpoint (derived from serviceName if empty) |
 | `versitygw.adminPort` | int | `7071` | Admin API port (used when adminEndpoint is empty) |

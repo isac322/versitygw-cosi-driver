@@ -28,7 +28,7 @@ The suite also exercises the underlying gateway client directly:
 | ID | Test | Expected behavior |
 | --- | --- | --- |
 | TC-I-071 | `TestGetUserReturnsStoredSecret`, `TestCreateUserAlreadyExists`, `TestDeleteUser`, `TestDeleteUserNotFound`, `TestListUsers` | The Admin API returns the stored secret, reports duplicate accounts, deletes accounts idempotently, and lists users. |
-| TC-I-072 | `TestClientCreateBucketIdempotentAndCollision`, `TestClientHeadBucket`, `TestClientDeleteBucket`, `TestListBuckets` | The client distinguishes bucket collisions, missing buckets, non-empty buckets, and owner mismatches. |
+| TC-I-072 | `TestClientCreateBucketIdempotentAndCollision`, `TestClientHeadBucket`, `TestClientDeleteBucket`, `TestListBuckets` | The client distinguishes bucket collisions, missing buckets, non-empty buckets, and permission denials, including owner check failures. |
 | TC-I-073 | `TestClientPolicyPreservesUnmanaged` | Setting and removing a managed statement preserves the exact bytes and effective permissions of an unmanaged conditional statement. |
 | TC-I-074 | `TestClientPolicyTooLarge` | A policy update past VersityGW's 20,480-byte limit returns the typed size error and leaves the previous policy intact. |
 

@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/aws/smithy-go"
@@ -14,6 +16,7 @@ import (
 	"github.com/versity/versitygw/auth"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"k8s.io/klog/v2"
 	"k8s.io/klog/v2/ktesting"
 	cosi "sigs.k8s.io/container-object-storage-interface/proto"
@@ -142,6 +145,46 @@ func TestRollbackAccessAccountAfterCancellation(t *testing.T) {
 	}
 }
 
+func TestParametersSizeMatchesProtobuf(t *testing.T) {
+	t.Parallel()
+
+	for _, wantSize := range []int{4095, 4096, 4097} {
+		t.Run(strconv.Itoa(wantSize), func(t *testing.T) {
+			t.Parallel()
+
+			params := map[string]string{"": "", "é": "", strings.Repeat("z", 128): ""}
+			baseline := proto.Size(&cosi.DriverCreateBucketRequest{Parameters: params})
+			// Growing the empty value adds two varint bytes: one for its length
+			// and one for the enclosing entry length.
+			params["é"] = strings.Repeat("x", wantSize-baseline-2)
+			require.Equal(t, wantSize, proto.Size(&cosi.DriverCreateBucketRequest{Parameters: params}))
+			err := validateParametersSize(params)
+			if wantSize <= 4096 {
+				require.NoError(t, err)
+			} else {
+				require.Equal(t, codes.InvalidArgument, status.Code(err))
+				require.ErrorContains(t, validateParameters(params), "4096 bytes")
+			}
+		})
+	}
+}
+
+func TestAdminRPCErrorRedactsAccountData(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		backend error
+		want    codes.Code
+	}{
+		{auth.ErrUserExists, codes.AlreadyExists},
+		{auth.ErrNoSuchUser, codes.NotFound},
+	} {
+		err := adminRPCError(fmt.Errorf("credential body: %w", tt.backend), "manage access account")
+		require.Equal(t, tt.want, status.Code(err))
+		require.NotContains(t, err.Error(), "credential body")
+	}
+}
+
 func TestBackendErrorMapping(t *testing.T) {
 	t.Parallel()
 
@@ -154,11 +197,11 @@ func TestBackendErrorMapping(t *testing.T) {
 		{"missing bucket", versitygw.ErrNoSuchBucket, codes.NotFound},
 		{"non-empty bucket", versitygw.ErrBucketNotEmpty, codes.FailedPrecondition},
 		{"policy not persisted", versitygw.ErrPolicyNotPersisted, codes.FailedPrecondition},
-		{"foreign bucket owner", versitygw.ErrBucketOwnerMismatch, codes.InvalidArgument},
+		{"access denied", versitygw.ErrPermissionDenied, codes.PermissionDenied},
+		{"gateway credentials", versitygw.ErrGatewayAuth, codes.FailedPrecondition},
+		{"foreign policy SID", versitygw.ErrPolicyStatementConflict, codes.AlreadyExists},
 		{"policy too large", versitygw.ErrPolicyTooLarge, codes.ResourceExhausted},
 		{"invalid policy ARN", &smithy.GenericAPIError{Code: "MalformedPolicy", Message: "Action does not apply to any resource(s) in statement"}, codes.Internal},
-		{"existing IAM account", auth.ErrUserExists, codes.AlreadyExists},
-		{"missing IAM account", auth.ErrNoSuchUser, codes.NotFound},
 		{"canceled", context.Canceled, codes.Canceled},
 		{"timed out", context.DeadlineExceeded, codes.DeadlineExceeded},
 	}
@@ -166,8 +209,14 @@ func TestBackendErrorMapping(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			err := bucketRPCError(fmt.Errorf("gateway operation failed: %w", tt.err), "test bucket operation on", "sample")
+			backendErr := fmt.Errorf("private endpoint at https://gateway.invalid: %w", tt.err)
+			logs := new(ktesting.BufferTL)
+			logger := ktesting.NewLogger(logs, ktesting.NewConfig(ktesting.Verbosity(4)))
+			err := bucketRPCError(klog.NewContext(t.Context(), logger), backendErr, "test operation", "sample")
 			require.Equal(t, tt.code, status.Code(err))
+			require.NotContains(t, err.Error(), "https://gateway.invalid")
+			require.Contains(t, logs.String(), "S3 operation failed")
+			require.NotContains(t, logs.String(), "https://gateway.invalid")
 		})
 	}
 }

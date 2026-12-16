@@ -35,6 +35,7 @@ func TestDeploymentManifests(t *testing.T) {
 	}{
 		{
 			name:           "Helm defaults",
+			addressingStyle: "path",
 			tool:           "helm",
 			args:           []string{"template", "driver", helmChart, "--set", "driver.name=" + driverName},
 			deletionPolicy: "Delete",
@@ -51,6 +52,8 @@ func TestDeploymentManifests(t *testing.T) {
 				"--set", "bucketAccessClass.multiBucketAccess=SingleBucket",
 				"--set-json", `bucketAccessClass.disallowedBucketAccessModes={"objectData":["WriteOnly"],"objectMetadata":["ReadWrite"],"bucketMetadata":["ReadOnly"]}`,
 				"--set", "sidecar.extraArgs={--zap-log-level=debug}",
+				"--set", "versitygw.s3AdvertisedEndpoint=https://objects.example.com",
+				"--set", "versitygw.s3AddressingStyle=virtual",
 			},
 			deletionPolicy: "Retain",
 			multiBucket:    "SingleBucket",
@@ -92,7 +95,7 @@ func TestDeploymentManifests(t *testing.T) {
 			}
 
 			assertClass(t, manifests["BucketAccessClass"], accessClass)
-			assertDeployment(t, manifests["Deployment"], tt.sidecarArgs, tt.driverImage)
+			assertDeployment(t, manifests["Deployment"], tt.sidecarArgs, tt.driverImage, tt.advertisedEndpoint, tt.addressingStyle)
 			assertSidecarRules(t, manifests["ClusterRole"])
 		})
 	}
@@ -189,13 +192,14 @@ func assertClass(t *testing.T, doc *manifest, want map[string]any) {
 	}
 }
 
-func assertDeployment(t *testing.T, doc *manifest, sidecarArgs []string, driverImage string) {
+func assertDeployment(t *testing.T, doc *manifest, sidecarArgs []string, driverImage, endpoint, style string) {
 	t.Helper()
 
 	type container struct {
 		Name         string
 		Image        string
 		Args         []string
+		Env          []struct{ Name, Value string }
 		VolumeMounts []map[string]any `yaml:"volumeMounts"`
 	}
 
@@ -226,7 +230,24 @@ func assertDeployment(t *testing.T, doc *manifest, sidecarArgs []string, driverI
 		require.Equal(t, driverImage, driver.Image)
 	}
 
-	require.Contains(t, driver.Args, "--endpoint=/var/lib/cosi/cosi.sock")
+	require.Empty(t, driver.Args, "driver arguments must not override the shared socket endpoint")
+	envValues := func(c container) map[string]string {
+		values := make(map[string]string, len(c.Env))
+		for _, env := range c.Env {
+			values[env.Name] = env.Value
+		}
+		return values
+	}
+	driverEnv := envValues(driver)
+	const socketEndpoint = "unix:///var/lib/cosi/cosi.sock"
+	require.Equal(t, socketEndpoint, driverEnv["COSI_ENDPOINT"])
+	require.Equal(t, socketEndpoint, envValues(sidecar)["COSI_ENDPOINT"])
+	require.Equal(t, "http://versitygw:7070", driverEnv["VERSITYGW_S3_ENDPOINT"])
+	if style != "" {
+		require.Contains(t, driverEnv, "VERSITYGW_S3_ADVERTISED_ENDPOINT")
+		require.Equal(t, endpoint, driverEnv["VERSITYGW_S3_ADVERTISED_ENDPOINT"])
+		require.Equal(t, style, driverEnv["VERSITYGW_S3_ADDRESSING_STYLE"])
+	}
 
 	mount := map[string]any{"name": "socket-dir", "mountPath": "/var/lib/cosi"}
 	require.Contains(t, driver.VolumeMounts, mount)
