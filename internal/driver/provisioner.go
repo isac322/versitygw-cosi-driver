@@ -283,7 +283,8 @@ func (s *ProvisionerServer) DriverRevokeBucketAccess(ctx context.Context, req *c
 
 	policyErr := s.client.RemoveBucketPolicyPrincipal(ctx, bucketID, accountID)
 	if policyErr != nil && !errors.Is(policyErr, versitygw.ErrPolicyTooLarge) &&
-		!errors.Is(policyErr, versitygw.ErrBucketPolicyNotPersisted) {
+		!errors.Is(policyErr, versitygw.ErrBucketPolicyNotPersisted) &&
+		!errors.Is(policyErr, versitygw.ErrPolicyStatementConflict) {
 		return nil, mapToGRPCError(policyErr, "remove bucket policy principal")
 	}
 

@@ -2,6 +2,8 @@ package driver_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
@@ -984,6 +986,35 @@ func TestRevokeWithOversizedExistingPolicy(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRevokeWithAmbiguousPrefixPolicyDisablesUser(t *testing.T) {
+	t.Parallel()
+
+	const accountID, bucket = "ba-revoked", "test-bucket"
+	hash := sha256.Sum256([]byte(accountID))
+	statement := `{"Sid":"VersityGWCOSIDriver-` + hex.EncodeToString(hash[:]) + `","Effect":"Allow",` +
+		`"Principal":{"AWS":["ba-revoked"]},"Action":["s3:PutObject","s3:DeleteObject","s3:AbortMultipartUpload","s3:ListMultipartUploadParts"],` +
+		`"Resource":["arn:aws:s3:::test-bucket/team/*"]}`
+	policy := `{"Version":"2012-10-17","Statement":[` + statement + `,` + statement + `]}`
+	mock := &mockS3Handler{policies: map[string]string{bucket: policy}}
+	env := setupComponentTest(t, mock, &mockAdminHandler{})
+
+	_, err := env.srv.DriverRevokeBucketAccess(t.Context(), &cosi.DriverRevokeBucketAccessRequest{
+		BucketId:  bucket,
+		AccountId: accountID,
+	})
+	requireGRPCCode(t, err, codes.AlreadyExists)
+	require.Equal(t, []string{http.MethodGet}, mock.getMethods())
+	mock.mu.Lock()
+	stored := mock.policies[bucket]
+	mock.mu.Unlock()
+	require.Equal(t, policy, stored)
+
+	calls := env.adminMock.getCalls()
+	require.Len(t, calls, 1)
+	require.Equal(t, "/delete-user", calls[0].Path)
+	require.Equal(t, "access="+accountID, calls[0].Query)
 }
 
 func TestGatewayErrorsReturnOnlyAllowlistedMessages(t *testing.T) {
