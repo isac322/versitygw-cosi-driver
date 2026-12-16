@@ -21,6 +21,8 @@ import (
 	"github.com/isac322/versitygw-cosi-driver/internal/versitygw"
 )
 
+var errLegacyUserConflict = status.Error(codes.AlreadyExists, "access account already exists with a different role")
+
 type accountLock struct {
 	sync.Mutex
 	users int
@@ -203,7 +205,7 @@ func (s *ProvisionerServer) DriverGrantBucketAccess(ctx context.Context, req *co
 		}
 	}
 	if s.iam != nil {
-		key, secret, err := s.grantIAM(ctx, record, document)
+		key, secret, err := s.grantIAM(ctx, record, document, needsCreate)
 		if err != nil {
 			return nil, err
 		}
@@ -212,6 +214,9 @@ func (s *ProvisionerServer) DriverGrantBucketAccess(ctx context.Context, req *co
 
 	secret, created, err := s.getOrCreateAccessSecret(ctx, accountID)
 	if err != nil {
+		if needsCreate && errors.Is(err, errLegacyUserConflict) {
+			s.rollbackGrantReservation(ctx, accountID)
+		}
 		return nil, err
 	}
 
@@ -291,6 +296,14 @@ func (s *ProvisionerServer) DriverRevokeBucketAccess(ctx context.Context, req *c
 	lock := s.lockAccount(accountID)
 	defer s.unlockAccount(accountID, lock)
 
+	record, err := s.storedGrant(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	if record != nil && record.IdentityMode != s.identityMode() {
+		return nil, status.Error(codes.FailedPrecondition, "grant was created in a different identity mode")
+	}
+
 	if s.iam != nil {
 		if err := s.revokeIAM(ctx, accountID); err != nil {
 			return nil, err
@@ -298,14 +311,7 @@ func (s *ProvisionerServer) DriverRevokeBucketAccess(ctx context.Context, req *c
 		return &cosi.DriverRevokeBucketAccessResponse{}, nil
 	}
 
-	record, err := s.storedGrant(ctx, accountID)
-	if err != nil {
-		return nil, err
-	}
 	if record != nil {
-		if record.IdentityMode != s.identityMode() {
-			return &cosi.DriverRevokeBucketAccessResponse{}, nil
-		}
 		bucketIDs = bucketIDs[:0]
 		for _, bucket := range record.Buckets {
 			bucketIDs = append(bucketIDs, bucket.BucketID)
@@ -367,7 +373,7 @@ func (s *ProvisionerServer) getOrCreateAccessSecret(ctx context.Context, account
 		return "", false, adminRPCError(err, "look up access account")
 	}
 	if account.Role != auth.RoleUser {
-		return "", false, status.Error(codes.AlreadyExists, "access account already exists with a different role")
+		return "", false, errLegacyUserConflict
 	}
 	if account.Secret == "" {
 		return "", false, status.Error(codes.Internal, "existing access account has no secret key")

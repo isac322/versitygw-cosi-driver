@@ -58,10 +58,13 @@ func iamPolicyDocument(buckets []*cosi.DriverGrantBucketAccessRequest_AccessRequ
 	return document, nil
 }
 
-func (s *ProvisionerServer) grantIAM(ctx context.Context, record *state.GrantRecord, policy []byte) (keyID, secret string, err error) {
+func (s *ProvisionerServer) grantIAM(ctx context.Context, record *state.GrantRecord, policy []byte, reserved bool) (keyID, secret string, err error) {
 	userName := record.AccountID
 	user, err := s.iam.EnsureIAMUser(ctx, userName, versitygw.IAMUserPath)
 	if err != nil {
+		if reserved && errors.Is(err, versitygw.ErrUserConflict) {
+			s.rollbackGrantReservation(ctx, userName)
+		}
 		return "", "", iamRPCError(err, "ensure IAM user")
 	}
 	keys, err := s.iam.ListIAMAccessKeys(ctx, userName)
@@ -118,13 +121,6 @@ func (s *ProvisionerServer) putIAMPolicy(ctx context.Context, userName string, p
 func (s *ProvisionerServer) revokeIAM(ctx context.Context, accountID string) error {
 	if s.store == nil {
 		return status.Error(codes.FailedPrecondition, "standalone IAM requires a grant store")
-	}
-	record, err := s.storedGrant(ctx, accountID)
-	if err != nil {
-		return err
-	}
-	if record != nil && record.IdentityMode != s.identityMode() {
-		return nil
 	}
 	user, err := s.iam.GetIAMUser(ctx, accountID)
 	if errors.Is(err, versitygw.ErrIAMNoSuchEntity) {

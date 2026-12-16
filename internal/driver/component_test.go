@@ -21,6 +21,7 @@ import (
 	"k8s.io/klog/v2/ktesting"
 	cosi "sigs.k8s.io/container-object-storage-interface/proto"
 
+	"github.com/isac322/versitygw-cosi-driver/internal/config"
 	"github.com/isac322/versitygw-cosi-driver/internal/driver"
 	"github.com/isac322/versitygw-cosi-driver/internal/state"
 	"github.com/isac322/versitygw-cosi-driver/internal/versitygw"
@@ -621,6 +622,65 @@ func TestLegacyGrantStoreRejectsChangedIntent(t *testing.T) {
 	require.NoError(t, err)
 	_, err = store.Get(t.Context(), req.GetAccountId())
 	require.ErrorIs(t, err, state.ErrNotFound)
+}
+
+func TestLegacyGrantRollsBackOnlyNewForeignAccountReservation(t *testing.T) {
+	t.Parallel()
+
+	var policy atomic.Pointer[string]
+	gateway := newAccessBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		serveStoredPolicy(w, r, &policy)
+	}, nil)
+	req := componentGrantRequest("test-bucket")
+	foreign := &auth.Account{Access: req.GetAccountId(), Secret: "operator-test-secret", Role: auth.RoleAdmin}
+	gateway.account.Store(foreign)
+	store := new(state.MemoryStore)
+	client := versitygw.NewClient(gateway.endpoint, gateway.endpoint, "admin", "test-secret")
+	server := driver.NewProvisionerServerWithIdentity(client, gateway.endpoint, "", cosi.S3AddressingStyle_PATH, nil, store)
+
+	_, err := server.DriverGrantBucketAccess(t.Context(), req)
+	require.Equal(t, codes.AlreadyExists, status.Code(err))
+	_, err = store.Get(t.Context(), req.GetAccountId())
+	require.ErrorIs(t, err, state.ErrNotFound, "foreign ownership must not leave a new reservation")
+	require.Same(t, foreign, gateway.account.Load())
+	require.Nil(t, policy.Load())
+
+	gateway.account.Store(nil)
+	_, err = server.DriverGrantBucketAccess(t.Context(), req)
+	require.NoError(t, err)
+	existing, err := store.Get(t.Context(), req.GetAccountId())
+	require.NoError(t, err)
+	gateway.account.Store(foreign)
+	previousPolicy := policy.Load()
+
+	_, err = server.DriverGrantBucketAccess(t.Context(), req)
+	require.Equal(t, codes.AlreadyExists, status.Code(err))
+	saved, err := store.Get(t.Context(), req.GetAccountId())
+	require.NoError(t, err)
+	require.Equal(t, existing, saved)
+	require.Same(t, foreign, gateway.account.Load())
+	require.Same(t, previousPolicy, policy.Load())
+}
+
+func TestLegacyRevokeRejectsStandaloneIAMGrant(t *testing.T) {
+	t.Parallel()
+
+	gateway := newBackendProbe(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+	})
+	req := componentGrantRequest("test-bucket")
+	store := new(state.MemoryStore)
+	record := &state.GrantRecord{AccountID: req.GetAccountId(), IdentityMode: config.IdentityModeStandaloneIAM, AccessKeyID: "iam-key"}
+	require.NoError(t, store.Create(t.Context(), record))
+	client := versitygw.NewClient(gateway.endpoint, gateway.endpoint, "admin", "test-secret")
+	server := driver.NewProvisionerServerWithIdentity(client, gateway.endpoint, "", cosi.S3AddressingStyle_PATH, nil, store)
+
+	_, err := server.DriverRevokeBucketAccess(t.Context(), componentRevokeRequest(req, "test-bucket"))
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	require.Zero(t, gateway.requests.Load())
+	saved, err := store.Get(t.Context(), req.GetAccountId())
+	require.NoError(t, err)
+	require.Equal(t, record, saved)
 }
 
 type accessBackend struct {

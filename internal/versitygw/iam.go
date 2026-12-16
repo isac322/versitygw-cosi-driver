@@ -66,14 +66,21 @@ func (c *IAMClient) EnsureIAMUser(ctx context.Context, userName, path string) (I
 		User IAMUser `xml:"CreateUserResult>User"`
 	}
 	err := c.query(ctx, "CreateUser", url.Values{"UserName": {userName}, "Path": {path}}, &result)
-	if errors.Is(err, errIAMEntityExists) {
+	existing := errors.Is(err, errIAMEntityExists)
+	if existing {
 		result.User, err = c.GetIAMUser(ctx, userName)
 	}
 	if err != nil {
 		return IAMUser{}, err
 	}
-	if result.User.Name != userName || result.User.Path != path {
-		return IAMUser{}, ErrUserConflict
+	if result.User.Name != userName || result.User.Path == "" {
+		return IAMUser{}, errors.New("IAM returned an unexpected user identity")
+	}
+	if result.User.Path != path {
+		if existing {
+			return IAMUser{}, ErrUserConflict
+		}
+		return IAMUser{}, errors.New("IAM created a user with an unexpected path")
 	}
 	return result.User, nil
 }

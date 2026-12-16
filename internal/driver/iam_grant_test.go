@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/status"
 	cosi "sigs.k8s.io/container-object-storage-interface/proto"
 
+	"github.com/isac322/versitygw-cosi-driver/internal/config"
 	"github.com/isac322/versitygw-cosi-driver/internal/state"
 	"github.com/isac322/versitygw-cosi-driver/internal/versitygw"
 )
@@ -75,13 +76,70 @@ func TestStandaloneIAMNeverModifiesForeignUser(t *testing.T) {
 	t.Parallel()
 
 	mock := &iamTestGateway{path: "/operator/", key: "operator-key"}
-	srv := iamTestServer(t, mock, new(state.MemoryStore))
+	store := new(state.MemoryStore)
+	srv := iamTestServer(t, mock, store)
 	req := stateTestGrant("example-bucket")
 	_, err := srv.DriverGrantBucketAccess(t.Context(), req)
 	require.Equal(t, codes.AlreadyExists, status.Code(err))
+	_, err = store.Get(t.Context(), iamTestAccount)
+	require.ErrorIs(t, err, state.ErrNotFound, "foreign ownership must not leave a new reservation")
 	_, err = srv.DriverRevokeBucketAccess(t.Context(), stateTestRevoke(req))
 	require.NoError(t, err)
 	require.Equal(t, "operator-key", mock.liveKey())
+
+	record, needsCreate, err := srv.grantRecord(t.Context(), req)
+	require.NoError(t, err)
+	require.True(t, needsCreate)
+	record.AccessKeyID = "prior-key"
+	record.SecretAccessKey = "prior-test-secret"
+	require.NoError(t, store.Create(t.Context(), record))
+
+	_, err = srv.DriverGrantBucketAccess(t.Context(), req)
+	require.Equal(t, codes.AlreadyExists, status.Code(err))
+	saved, err := store.Get(t.Context(), iamTestAccount)
+	require.NoError(t, err)
+	require.Equal(t, "prior-key", saved.AccessKeyID)
+	require.Equal(t, record.ResourceVersion, saved.ResourceVersion)
+	require.Equal(t, "operator-key", mock.liveKey())
+}
+
+func TestStandaloneIAMKeepsReservationAfterIncompleteCreateUserResponse(t *testing.T) {
+	t.Parallel()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			return
+		}
+		_, _ = io.WriteString(w, "<CreateUserResponse/>")
+	}))
+	t.Cleanup(backend.Close)
+	client := versitygw.NewClient(backend.URL, backend.URL, "key", "test-secret")
+	iam := versitygw.NewIAMClient(backend.URL, "key", "test-secret")
+	store := new(state.MemoryStore)
+	server := NewProvisionerServerWithIdentity(client, backend.URL, "", cosi.S3AddressingStyle_PATH, iam, store)
+
+	_, err := server.DriverGrantBucketAccess(t.Context(), stateTestGrant("example-bucket"))
+	require.Equal(t, codes.Internal, status.Code(err))
+	saved, err := store.Get(t.Context(), iamTestAccount)
+	require.NoError(t, err)
+	require.Empty(t, saved.AccessKeyID)
+}
+
+func TestStandaloneIAMRevokeRejectsLegacyGrant(t *testing.T) {
+	t.Parallel()
+
+	mock := &iamTestGateway{path: versitygw.IAMUserPath, key: "iam-key"}
+	store := new(state.MemoryStore)
+	record := &state.GrantRecord{AccountID: iamTestAccount, IdentityMode: config.IdentityModeLegacyAdmin, AccessKeyID: "legacy-key"}
+	require.NoError(t, store.Create(t.Context(), record))
+	srv := iamTestServer(t, mock, store)
+
+	_, err := srv.DriverRevokeBucketAccess(t.Context(), stateTestRevoke(stateTestGrant("example-bucket")))
+	require.Equal(t, codes.FailedPrecondition, status.Code(err))
+	saved, err := store.Get(t.Context(), iamTestAccount)
+	require.NoError(t, err)
+	require.Equal(t, record, saved)
+	require.Equal(t, "iam-key", mock.liveKey())
 }
 
 func TestStandaloneIAMPreflightsPolicyBeforeBackendWrites(t *testing.T) {

@@ -26,7 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Reject grant retries that change the recorded buckets, access modes, or
-  parameters when Kubernetes grant state is enabled.
+  parameters when Kubernetes grant state is enabled. Remove new pending grant
+  records when the account belongs to another owner.
+- Reject revocation in a different identity mode instead of reporting success
+  while the original credentials remain active.
+- Keep environment-provided credential values out of command-line help.
 - Revoke validates the S3/KEY scope and processes each distinct bucket once.
   Grant rejects foreign policy statements that share its statement ID, and
   revoke leaves them intact.

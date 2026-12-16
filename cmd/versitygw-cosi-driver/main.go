@@ -35,18 +35,31 @@ func main() {
 	flag.StringVar(&cfg.S3AdvertisedEndpoint, "versitygw-s3-advertised-endpoint", envOrDefault("VERSITYGW_S3_ADVERTISED_ENDPOINT", ""), "S3 endpoint URL advertised to workloads (defaults to the S3 API endpoint)")
 	flag.StringVar(&cfg.S3AddressingStyle, "versitygw-s3-addressing-style", envOrDefault("VERSITYGW_S3_ADDRESSING_STYLE", ""), "S3 addressing style advertised to workloads (path or virtual; defaults to path)")
 	flag.StringVar(&cfg.AdminEndpoint, "versitygw-admin-endpoint", envOrDefault("VERSITYGW_ADMIN_ENDPOINT", "http://localhost:7071"), "versitygw Admin API endpoint URL")
-	flag.StringVar(&cfg.AdminAccessKey, "admin-access", envOrDefault("VERSITYGW_ADMIN_ACCESS", ""), "versitygw admin access key")
-	flag.StringVar(&cfg.AdminSecretKey, "admin-secret", envOrDefault("VERSITYGW_ADMIN_SECRET", ""), "versitygw admin secret key")
+	flag.StringVar(&cfg.AdminAccessKey, "admin-access", "", "versitygw admin access key")
+	flag.StringVar(&cfg.AdminSecretKey, "admin-secret", "", "versitygw admin secret key")
 	flag.StringVar(&cfg.IdentityMode, "versitygw-identity-mode", os.Getenv("VERSITYGW_IDENTITY_MODE"), "Grant identity mode: legacy-admin or standalone-iam")
 	flag.StringVar(&cfg.IAMEndpoint, "versitygw-iam-endpoint", os.Getenv("VERSITYGW_IAM_ENDPOINT"), "VersityGW standalone IAM API endpoint URL")
-	flag.StringVar(&cfg.IAMAccessKey, "iam-access", os.Getenv("VERSITYGW_IAM_ACCESS"), "IAM API access key (defaults to admin-access)")
-	flag.StringVar(&cfg.IAMSecretKey, "iam-secret", os.Getenv("VERSITYGW_IAM_SECRET"), "IAM API secret key (defaults to admin-secret)")
+	flag.StringVar(&cfg.IAMAccessKey, "iam-access", "", "IAM API access key (defaults to admin-access)")
+	flag.StringVar(&cfg.IAMSecretKey, "iam-secret", "", "IAM API secret key (defaults to admin-secret)")
 	flag.StringVar(&cfg.StateNamespace, "state-namespace", os.Getenv("DRIVER_STATE_NAMESPACE"), "Namespace for grant state Secrets (defaults to POD_NAMESPACE)")
 	flag.StringVar(&cfg.Region, "region", envOrDefault("VERSITYGW_REGION", ""), "S3 region")
 
 	klog.InitFlags(nil)
 	flag.Parse()
 
+	// Read credentials after parsing so flag usage never prints them as defaults.
+	if cfg.AdminAccessKey == "" {
+		cfg.AdminAccessKey = os.Getenv("VERSITYGW_ADMIN_ACCESS")
+	}
+	if cfg.AdminSecretKey == "" {
+		cfg.AdminSecretKey = os.Getenv("VERSITYGW_ADMIN_SECRET")
+	}
+	if cfg.IAMAccessKey == "" {
+		cfg.IAMAccessKey = os.Getenv("VERSITYGW_IAM_ACCESS")
+	}
+	if cfg.IAMSecretKey == "" {
+		cfg.IAMSecretKey = os.Getenv("VERSITYGW_IAM_SECRET")
+	}
 	cfg.ApplyDefaults()
 	if err := cfg.Validate(); err != nil {
 		klog.Fatalf("Invalid configuration: %v", err)

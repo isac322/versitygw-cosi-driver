@@ -8,9 +8,11 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"k8s.io/klog/v2"
 	cosi "sigs.k8s.io/container-object-storage-interface/proto"
 
 	"github.com/isac322/versitygw-cosi-driver/internal/config"
@@ -86,6 +88,17 @@ func (s *ProvisionerServer) deleteGrantRecord(ctx context.Context, accountID str
 		return stateRPCError(err)
 	}
 	return nil
+}
+
+// Only call this for a reservation created by the current grant when backend
+// ownership checks establish that no access could have been provisioned.
+func (s *ProvisionerServer) rollbackGrantReservation(ctx context.Context, accountID string) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+
+	if err := s.deleteGrantRecord(cleanupCtx, accountID); err != nil {
+		klog.FromContext(ctx).Error(err, "Grant reservation rollback failed", "accountId", accountID)
+	}
 }
 
 func stateRPCError(err error) error {
