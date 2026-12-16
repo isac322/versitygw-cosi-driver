@@ -137,7 +137,7 @@ func (c *Client) updateAccessStatement(ctx context.Context, bucket, principal, s
 		return c.deleteBucketPolicy(ctx, bucket)
 	}
 	encoded := policy.encode()
-	if replacement != nil {
+	if !suppressInvalidPolicy {
 		var compact bytes.Buffer
 		if err := json.Compact(&compact, []byte(encoded)); err != nil {
 			return fmt.Errorf("compact policy for bucket %q: %w: %w", bucket, ErrInvalidPolicy, err)
