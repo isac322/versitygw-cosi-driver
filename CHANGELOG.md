@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-17
+
 ### Added
 
 - Allow a separate S3 endpoint in bucket credentials through
@@ -463,7 +465,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - GitHub Actions CI/CD pipeline with container image and Helm chart releases.
 - Dockerfile with multi-stage build and security hardening.
 
-[Unreleased]: https://github.com/isac322/versitygw-cosi-driver/compare/app-v0.7.1...HEAD
+[Unreleased]: https://github.com/isac322/versitygw-cosi-driver/compare/app-v0.7.2...HEAD
+[0.7.2]: https://github.com/isac322/versitygw-cosi-driver/compare/app-v0.7.1...app-v0.7.2
 [0.7.1]: https://github.com/isac322/versitygw-cosi-driver/compare/app-v0.7.0...app-v0.7.1
 [0.7.0]: https://github.com/isac322/versitygw-cosi-driver/compare/app-v0.6.0...app-v0.7.0
 [0.6.0]: https://github.com/isac322/versitygw-cosi-driver/compare/app-v0.5.1...app-v0.6.0
