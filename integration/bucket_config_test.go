@@ -97,12 +97,22 @@ func TestBucketConfigurationTagsAndCORS(t *testing.T) {
 	require.Equal(t, "write", aws.ToString(cors.CORSRules[1].ID))
 	require.Equal(t, []string{"Content-Type"}, cors.CORSRules[1].AllowedHeaders)
 
-	// Static imports accept extra tags, but not a different CORS rule order.
+	// Replay restores requested tags without removing unrelated tags.
+	operatorTag := types.Tag{Key: aws.String("operator"), Value: aws.String("keep")}
 	_, err = root.PutBucketTagging(t.Context(), &s3.PutBucketTaggingInput{
-		Bucket:  bucket,
-		Tagging: &types.Tagging{TagSet: append(tags.TagSet, types.Tag{Key: aws.String("operator"), Value: aws.String("keep")})},
+		Bucket: bucket,
+		Tagging: &types.Tagging{TagSet: []types.Tag{
+			operatorTag,
+			{Key: aws.String("team.name"), Value: aws.String("drifted")},
+		}},
 	})
 	require.NoError(t, err)
+	_, err = server.DriverCreateBucket(t.Context(), create)
+	require.NoError(t, err)
+	_, err = server.DriverCreateBucket(t.Context(), create)
+	require.NoError(t, err)
+
+	// Static imports accept extra tags, but not a different CORS rule order.
 	_, err = server.DriverGetBucket(t.Context(), &cosi.DriverGetBucketRequest{
 		BucketId: create.GetBucketId(), Parameters: create.GetParameters(),
 	})
@@ -118,5 +128,9 @@ func TestBucketConfigurationTagsAndCORS(t *testing.T) {
 	require.Equal(t, "read", aws.ToString(cors.CORSRules[0].ID))
 	tags, err = root.GetBucketTagging(t.Context(), &s3.GetBucketTaggingInput{Bucket: bucket})
 	require.NoError(t, err)
-	require.Contains(t, tags.TagSet, types.Tag{Key: aws.String("operator"), Value: aws.String("keep")})
+	require.ElementsMatch(t, []types.Tag{
+		operatorTag,
+		{Key: aws.String("team.name"), Value: aws.String("analytics")},
+		{Key: aws.String("empty"), Value: aws.String("")},
+	}, tags.TagSet)
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -77,27 +78,72 @@ func (c *Client) reconcileVersioning(ctx context.Context, bucket *string, apply 
 }
 
 func (c *Client) reconcileTags(ctx context.Context, bucket *string, tags []types.Tag, apply bool) error {
-	if apply {
-		_, err := c.s3Client.PutBucketTagging(ctx, &s3.PutBucketTaggingInput{
-			Bucket:  bucket,
-			Tagging: &types.Tagging{TagSet: tags},
-		})
-		if err != nil {
-			return bucketConfigurationError(err, false)
-		}
-	}
-	got, err := c.s3Client.GetBucketTagging(ctx, &s3.GetBucketTaggingInput{Bucket: bucket})
-	if err != nil {
+	input := &s3.GetBucketTaggingInput{Bucket: bucket}
+	got, err := c.s3Client.GetBucketTagging(ctx, input)
+	var existing []types.Tag
+	switch {
+	case err == nil:
+		existing = got.TagSet
+	case s3ErrorCode(err) == "NoSuchTagSet":
+		// A gateway can report an empty tag set as a missing tag set.
+	default:
 		return bucketConfigurationError(err, apply)
 	}
-	for _, want := range tags {
-		if !slices.ContainsFunc(got.TagSet, func(tag types.Tag) bool {
-			return tag.Key != nil && *tag.Key == *want.Key && tag.Value != nil && *tag.Value == *want.Value
-		}) {
-			return ErrBucketConfigurationMismatch
-		}
+
+	if containsTags(existing, tags) {
+		return nil
+	}
+	if !apply {
+		return ErrBucketConfigurationMismatch
+	}
+
+	// PutBucketTagging replaces the entire set. Keep tags not managed by this class.
+	unrelated := slices.DeleteFunc(existing, func(tag types.Tag) bool {
+		return slices.ContainsFunc(tags, func(requested types.Tag) bool {
+			return aws.ToString(tag.Key) == *requested.Key
+		})
+	})
+	const maxTags = 50
+	if len(unrelated)+len(tags) > maxTags {
+		return fmt.Errorf("%w: merging requested and existing bucket tags would exceed %d tags", ErrBucketConfigurationMismatch, maxTags)
+	}
+	merged := tags
+	if len(unrelated) != 0 {
+		merged = make([]types.Tag, 0, len(unrelated)+len(tags))
+		merged = append(merged, unrelated...)
+		merged = append(merged, tags...)
+		slices.SortFunc(merged, func(a, b types.Tag) int {
+			return strings.Compare(aws.ToString(a.Key), aws.ToString(b.Key))
+		})
+	}
+	_, err = c.s3Client.PutBucketTagging(ctx, &s3.PutBucketTaggingInput{
+		Bucket:  bucket,
+		Tagging: &types.Tagging{TagSet: merged},
+	})
+	if err != nil {
+		return bucketConfigurationError(err, false)
+	}
+
+	got, err = c.s3Client.GetBucketTagging(ctx, input)
+	if err != nil {
+		return bucketConfigurationError(err, true)
+	}
+	if !containsTags(got.TagSet, merged) {
+		return ErrBucketConfigurationMismatch
 	}
 	return nil
+}
+
+func containsTags(existing, requested []types.Tag) bool {
+	for _, want := range requested {
+		if !slices.ContainsFunc(existing, func(tag types.Tag) bool {
+			return tag.Key != nil && want.Key != nil && *tag.Key == *want.Key &&
+				tag.Value != nil && want.Value != nil && *tag.Value == *want.Value
+		}) {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *Client) reconcileCORS(ctx context.Context, bucket *string, rules []types.CORSRule, apply bool) error {

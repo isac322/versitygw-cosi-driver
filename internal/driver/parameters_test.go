@@ -149,6 +149,9 @@ func TestCreateBucketRequiresConfigurationReadBack(t *testing.T) {
 				case r.Method == http.MethodGet && r.URL.Query().Has(tt.query) && wrote.Load():
 					w.WriteHeader(tt.httpStatus)
 					_, _ = io.WriteString(w, tt.response)
+				case r.Method == http.MethodGet && tt.query == "tagging" && r.URL.Query().Has("tagging"):
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, `<Error><Code>NoSuchTagSet</Code></Error>`)
 				default:
 					w.WriteHeader(http.StatusBadRequest)
 				}
@@ -162,6 +165,54 @@ func TestCreateBucketRequiresConfigurationReadBack(t *testing.T) {
 			})
 			require.Equal(t, codes.FailedPrecondition, status.Code(err))
 			require.True(t, wrote.Load())
+		})
+	}
+}
+
+func TestCreateBucketDoesNotRewriteMatchingOrOverLimitTags(t *testing.T) {
+	t.Parallel()
+
+	var tagSet strings.Builder
+	tagSet.WriteString("<Tagging><TagSet>")
+	for i := range 50 {
+		_, _ = fmt.Fprintf(&tagSet, "<Tag><Key>operator.%d</Key><Value>keep</Value></Tag>", i)
+	}
+	tagSet.WriteString("</TagSet></Tagging>")
+	existing := tagSet.String()
+
+	for _, tt := range []struct {
+		name, key string
+		code      codes.Code
+	}{
+		{"matching tag", "tag.operator.0", codes.OK},
+		{"new tag exceeds limit", "tag.extra", codes.FailedPrecondition},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var writes atomic.Int32
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Query().Has("tagging"):
+					_, _ = io.WriteString(w, existing)
+				case r.Method == http.MethodPut && r.URL.Query().Has("tagging"):
+					writes.Add(1)
+					w.WriteHeader(http.StatusBadRequest)
+				case r.Method == http.MethodPut:
+					w.WriteHeader(http.StatusOK)
+				default:
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			t.Cleanup(backend.Close)
+			client := versitygw.NewClient(backend.URL, backend.URL, "test-admin", "test-admin-secret")
+			server := NewProvisionerServer(client, backend.URL, "us-east-1")
+			_, err := server.DriverCreateBucket(t.Context(), &cosi.DriverCreateBucketRequest{
+				BucketId:   "test-bucket",
+				Parameters: map[string]string{tt.key: "keep"},
+			})
+			require.Equal(t, tt.code, status.Code(err))
+			require.Zero(t, writes.Load())
 		})
 	}
 }

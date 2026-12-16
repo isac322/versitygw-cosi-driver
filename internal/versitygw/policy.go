@@ -427,17 +427,11 @@ func (g *statementGroup) ownsListing(fields map[string]json.RawMessage) bool {
 		resources[0] != "arn:aws:s3:::"+g.bucket {
 		return false
 	}
-	if json.Unmarshal(fields["Action"], &actions) != nil || len(actions) == 0 {
+	if json.Unmarshal(fields["Action"], &actions) != nil || len(actions) != 2 {
 		return false
 	}
-	for _, action := range actions {
-		switch auth.Action(action) {
-		case auth.ListBucketAction, auth.ListBucketVersionsAction:
-		default:
-			return false
-		}
-	}
-	return true
+	bucket, versions := auth.ListBucketAction.String(), auth.ListBucketVersionsAction.String()
+	return actions[0] == bucket && actions[1] == versions || actions[0] == versions && actions[1] == bucket
 }
 
 // uniqueObjectFields returns nil for non-objects or duplicate keys; neither can prove ownership.

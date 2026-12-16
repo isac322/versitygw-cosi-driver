@@ -87,19 +87,22 @@ func TestMatchingSIDDoesNotOverrideForeignPolicy(t *testing.T) {
 		principal = "ba-alice"
 		owned     = `{"Sid":"cosibaalice","Effect":"Allow","Principal":{"AWS":"ba-alice"},"Action":"s3:ListBucket","Resource":"arn:aws:s3:::test-bucket"}`
 		ownedList = `{"Sid":"cosibaalice","Effect":"Allow","Principal":{"AWS":["ba-alice"]},"Action":["s3:ListBucket"],"Resource":["arn:aws:s3:::test-bucket"]}`
+		listSID   = `{"Sid":"cosibaaliceList","Effect":"Allow","Principal":{"AWS":["ba-alice"]},"Action":["s3:ListBucket"],"Resource":["arn:aws:s3:::test-bucket"],"Condition":{"StringLike":{"s3:prefix":["team-a/*"]}}}`
 	)
 	for name, foreign := range map[string]string{
-		"deny":                  strings.Replace(owned, `"Allow"`, `"Deny"`, 1),
-		"different principal":   strings.Replace(owned, `"ba-alice"`, `"ba-bob"`, 1),
-		"another AWS principal": strings.Replace(owned, `"ba-alice"`, `["ba-alice","ba-bob"]`, 1),
-		"service principal":     strings.Replace(owned, `"AWS":"ba-alice"`, `"AWS":"ba-alice","Service":"custom.example"`, 1),
-		"duplicate principal":   strings.Replace(owned, `"AWS":"ba-alice"`, `"AWS":"ba-bob","AWS":"ba-alice"`, 1),
-		"condition":             strings.TrimSuffix(owned, "}") + `, "Condition": null}`,
-		"not-principal":         strings.TrimSuffix(owned, "}") + `, "NotPrincipal": null}`,
-		"not-action":            strings.TrimSuffix(owned, "}") + `, "NotAction": null}`,
-		"not-resource":          strings.TrimSuffix(owned, "}") + `, "notresource": null}`,
-		"missing action":        strings.Replace(owned, `"Action":"s3:ListBucket",`, "", 1),
-		"missing resource":      strings.Replace(owned, `,"Resource":"arn:aws:s3:::test-bucket"`, "", 1),
+		"deny":                       strings.Replace(owned, `"Allow"`, `"Deny"`, 1),
+		"different principal":        strings.Replace(owned, `"ba-alice"`, `"ba-bob"`, 1),
+		"another AWS principal":      strings.Replace(owned, `"ba-alice"`, `["ba-alice","ba-bob"]`, 1),
+		"service principal":          strings.Replace(owned, `"AWS":"ba-alice"`, `"AWS":"ba-alice","Service":"custom.example"`, 1),
+		"duplicate principal":        strings.Replace(owned, `"AWS":"ba-alice"`, `"AWS":"ba-bob","AWS":"ba-alice"`, 1),
+		"condition":                  strings.TrimSuffix(owned, "}") + `, "Condition": null}`,
+		"not-principal":              strings.TrimSuffix(owned, "}") + `, "NotPrincipal": null}`,
+		"not-action":                 strings.TrimSuffix(owned, "}") + `, "NotAction": null}`,
+		"not-resource":               strings.TrimSuffix(owned, "}") + `, "notresource": null}`,
+		"missing action":             strings.Replace(owned, `"Action":"s3:ListBucket",`, "", 1),
+		"missing resource":           strings.Replace(owned, `,"Resource":"arn:aws:s3:::test-bucket"`, "", 1),
+		"list SID action subset":     listSID,
+		"list SID duplicate actions": strings.Replace(listSID, `["s3:ListBucket"]`, `["s3:ListBucket","s3:ListBucket"]`, 1),
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -129,7 +132,10 @@ func TestMatchingSIDDoesNotOverrideForeignPolicy(t *testing.T) {
 			})
 
 			err := client.SetAccessPolicy(t.Context(), bucket, principal, AccessPolicy{
-				Actions: []string{"s3:GetObject"}, Resources: []string{"arn:aws:s3:::test-bucket/*"},
+				Actions:      []string{"s3:GetObject"},
+				Resources:    []string{"arn:aws:s3:::test-bucket/team-a/*"},
+				ObjectPrefix: "team-a/",
+				ListObjects:  true,
 			})
 			require.ErrorIs(t, err, ErrPolicyStatementConflict)
 			require.Zero(t, writes.Load(), "grant must not write any part of the conflicting policy")
