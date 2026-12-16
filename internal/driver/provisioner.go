@@ -257,12 +257,17 @@ func (s *ProvisionerServer) DriverRevokeBucketAccess(ctx context.Context, req *c
 	lock := s.lockBucketAccess(bucketID)
 	defer s.unlockBucketAccess(bucketID, lock)
 
-	if err := s.client.RemoveBucketPolicyPrincipal(ctx, bucketID, accountID); err != nil {
-		return nil, mapToGRPCError(err, "remove bucket policy principal")
+	policyErr := s.client.RemoveBucketPolicyPrincipal(ctx, bucketID, accountID)
+	if policyErr != nil && !errors.Is(policyErr, versitygw.ErrPolicyTooLarge) {
+		return nil, mapToGRPCError(policyErr, "remove bucket policy principal")
 	}
 
 	if err := s.client.DeleteUser(ctx, accountID); err != nil {
 		return nil, mapToGRPCError(err, "delete user")
+	}
+	if policyErr != nil {
+		// Disable the credentials now; let COSI retry the policy edit.
+		return nil, mapToGRPCError(policyErr, "remove bucket policy principal")
 	}
 
 	return &cosi.DriverRevokeBucketAccessResponse{}, nil

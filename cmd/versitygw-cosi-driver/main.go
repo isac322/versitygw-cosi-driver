@@ -54,7 +54,7 @@ func main() {
 	}
 	defer listener.Close()
 
-	server := grpc.NewServer()
+	server := newGRPCServer()
 	cosi.RegisterIdentityServer(server, driver.NewIdentityServer(cfg.DriverName))
 	cosi.RegisterProvisionerServer(server, driver.NewProvisionerServer(client, cfg.S3AdvertisedEndpoint, cfg.Region))
 
@@ -78,6 +78,11 @@ func main() {
 		klog.InfoS("Received signal, shutting down", "signal", sig)
 		stopServer(server, 15*time.Second)
 	}
+}
+
+func newGRPCServer() *grpc.Server {
+	// Stop waits for accepted connections to finish their HTTP/2 handshakes.
+	return grpc.NewServer(grpc.ConnectionTimeout(5 * time.Second))
 }
 
 func stopServer(server *grpc.Server, timeout time.Duration) {

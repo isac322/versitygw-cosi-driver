@@ -26,6 +26,7 @@ import (
 	smithy "github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/versity/versitygw/auth"
+	"github.com/versity/versitygw/s3err"
 )
 
 // Client communicates with versitygw via S3 API and Admin API.
@@ -290,7 +291,7 @@ func (c *Client) PutBucketPolicy(ctx context.Context, bucket, principal string, 
 		policy.statements[index] = raw
 	}
 
-	if err := c.writeBucketPolicy(ctx, bucket, policy); err != nil {
+	if err := c.writeBucketPolicy(ctx, bucket, policy, true); err != nil {
 		return err
 	}
 	return c.checkPolicyGrant(ctx, bucket, resources, principal, sid, mode)
@@ -352,7 +353,8 @@ func (c *Client) removeBucketPolicyPrincipal(ctx context.Context, bucket, princi
 	if len(policy.statements) == 0 {
 		return c.DeleteBucketPolicy(ctx, bucket)
 	}
-	return c.writeBucketPolicy(ctx, bucket, policy)
+	// Revocation can shrink a legacy policy even if it is still over the current limit.
+	return c.writeBucketPolicy(ctx, bucket, policy, false)
 }
 
 type policyObject map[string]json.RawMessage
@@ -393,7 +395,7 @@ func (c *Client) readBucketPolicy(ctx context.Context, bucket string) (*rawBucke
 	return &policy, nil
 }
 
-func (c *Client) writeBucketPolicy(ctx context.Context, bucket string, policy *rawBucketPolicy) error {
+func (c *Client) writeBucketPolicy(ctx context.Context, bucket string, policy *rawBucketPolicy, preflightSize bool) error {
 	current := policy.fields["Statement"]
 	if len(policy.statements) == 1 && len(current) != 0 && current[0] == '{' {
 		policy.fields["Statement"] = policy.statements[0]
@@ -409,21 +411,38 @@ func (c *Client) writeBucketPolicy(ctx context.Context, bucket string, policy *r
 		return fmt.Errorf("marshal bucket policy for %q: %w", bucket, err)
 	}
 
-	var compact bytes.Buffer
-	if err := json.Compact(&compact, data); err != nil {
-		return fmt.Errorf("compact bucket policy: %w", err)
-	}
-	if compact.Len() > maxPolicyBytes {
-		return ErrPolicyTooLarge
+	if preflightSize {
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, data); err != nil {
+			return fmt.Errorf("compact bucket policy: %w", err)
+		}
+		if compact.Len() > maxPolicyBytes {
+			return ErrPolicyTooLarge
+		}
+		data = compact.Bytes()
 	}
 	_, err = c.s3Client.PutBucketPolicy(ctx, &s3.PutBucketPolicyInput{
 		Bucket: aws.String(bucket),
-		Policy: aws.String(compact.String()),
+		Policy: aws.String(string(data)),
 	})
 	if err != nil {
+		if isGatewayPolicyTooLarge(err) {
+			return ErrPolicyTooLarge
+		}
 		return fmt.Errorf("put bucket policy for %q: %w", bucket, classifyS3Error(err))
 	}
 	return nil
+}
+
+func isGatewayPolicyTooLarge(err error) bool {
+	apiErr, ok := errors.AsType[smithy.APIError](err)
+	if !ok {
+		return false
+	}
+	// VersityGW reports oversized bucket policies as MalformedPolicy. Other
+	// MalformedPolicy errors must not trigger credential deletion on revoke.
+	tooLarge, ok := errors.AsType[s3err.APIError](auth.ErrPolicyTooLarge)
+	return ok && apiErr.ErrorCode() == tooLarge.Code && apiErr.ErrorMessage() == tooLarge.Description
 }
 
 func (p *rawBucketPolicy) findGrant(resources []string, principal, sid string, mode AccessMode) (index int, target driverPolicyStatement, present bool, err error) {

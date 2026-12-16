@@ -916,6 +916,75 @@ func TestGrantPolicyPreflightRollsBackNewUser(t *testing.T) {
 	}
 }
 
+func TestRevokeWithOversizedExistingPolicy(t *testing.T) {
+	t.Parallel()
+
+	const accountID = "ba-revoked"
+	policy := `{"Version":"2012-10-17","Id":"` + strings.Repeat("a", 20_480) + `","Statement":[` +
+		`{"Sid":"VersityGWCOSIDriver","Effect":"Allow","Action":"s3:*",` +
+		`"Resource":["arn:aws:s3:::test-bucket","arn:aws:s3:::test-bucket/*"],"Principal":{"AWS":["ba-revoked","ba-keep"]}}]}`
+	for _, tc := range []struct {
+		name        string
+		putStatus   int
+		putBody     string
+		code        codes.Code
+		deletesUser bool
+	}{
+		{
+			name:        "gateway accepts smaller policy",
+			putStatus:   http.StatusNoContent,
+			code:        codes.OK,
+			deletesUser: true,
+		},
+		{
+			name:        "gateway rejects smaller policy as still oversized",
+			putStatus:   http.StatusBadRequest,
+			putBody:     s3Error("MalformedPolicy", "Normalized policy document exceeds the maximum allowed size of 20480 bytes"),
+			code:        codes.ResourceExhausted,
+			deletesUser: true,
+		},
+		{
+			name:      "gateway rejects smaller policy for another reason",
+			putStatus: http.StatusBadRequest,
+			putBody:   s3Error("MalformedPolicy", "Policy has invalid resource"),
+			code:      codes.Internal,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			env := setupComponentTest(t, &mockS3Handler{
+				onGetBucketPolicy: func(_ string) (int, string) { return http.StatusOK, policy },
+				onPutBucketPolicy: func(_, _ string) (int, string) { return tc.putStatus, tc.putBody },
+			}, &mockAdminHandler{})
+
+			_, err := env.srv.DriverRevokeBucketAccess(t.Context(), &cosi.DriverRevokeBucketAccessRequest{
+				BucketId:  "test-bucket",
+				AccountId: accountID,
+			})
+			if tc.code == codes.OK {
+				require.NoError(t, err)
+			} else {
+				requireGRPCCode(t, err, tc.code)
+			}
+			require.Equal(t, []string{http.MethodGet, http.MethodPut}, env.s3Mock.getMethods())
+			updated := env.s3Mock.getCalls()[1].Body
+			require.Greater(t, len(updated), 20_480)
+			require.Less(t, len(updated), len(policy))
+			require.NotContains(t, updated, accountID)
+			require.Contains(t, updated, "ba-keep")
+
+			calls := env.adminMock.getCalls()
+			if tc.deletesUser {
+				require.Len(t, calls, 1)
+				require.Equal(t, "/delete-user", calls[0].Path)
+				require.Equal(t, "access="+accountID, calls[0].Query)
+			} else {
+				require.Empty(t, calls)
+			}
+		})
+	}
+}
+
 func TestGatewayErrorsReturnOnlyAllowlistedMessages(t *testing.T) {
 	t.Parallel()
 

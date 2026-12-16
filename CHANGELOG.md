@@ -19,14 +19,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Leave conflicting bucket policy statements untouched and return `AlreadyExists`
-  on grant. Reject compacted policies above 20,480 bytes before sending them
-  to the gateway and roll back a newly created user.
+  on grant. Reject grants that would grow a compacted policy above 20,480
+  bytes and roll back a newly created user. During revoke, disable the old
+  credentials even if the gateway rejects the smaller policy as too large.
 - Redact gateway error bodies and URLs from gRPC errors. Return
   `FailedPrecondition` for gateway credential failures and `PermissionDenied`
   for forbidden bucket deletion, while still checking expected ownership.
 - Reject gateway URLs with unsupported schemes, userinfo, queries, or fragments.
 - Validate Unix socket paths, refuse to unlink anything except a confirmed
-  stale socket, and limit graceful shutdown to 15 seconds.
+  stale socket, and limit graceful shutdown to 15 seconds. Unfinished gRPC
+  connections time out after 5 seconds.
 
 ## [0.7.1] - 2026-12-16
 
