@@ -110,6 +110,9 @@ func (s *ProvisionerServer) DriverDeleteBucket(ctx context.Context, req *cosi.Dr
 	if err := validateBucketName(bucket); err != nil {
 		return nil, err
 	}
+	if err := validateParametersSize(req.GetParameters()); err != nil {
+		return nil, err
+	}
 	klog.FromContext(ctx).V(4).Info("DriverDeleteBucket", "bucketId", bucket)
 
 	if err := s.client.DeleteBucket(ctx, bucket); err != nil && !errors.Is(err, versitygw.ErrNoSuchBucket) {
@@ -187,6 +190,9 @@ func (s *ProvisionerServer) DriverRevokeBucketAccess(ctx context.Context, req *c
 		return nil, err
 	}
 	if err := validateAuthenticationType(req.GetAuthenticationType()); err != nil {
+		return nil, err
+	}
+	if err := validateParametersSize(req.GetParameters()); err != nil {
 		return nil, err
 	}
 	buckets := req.GetBuckets()

@@ -137,12 +137,14 @@ func (c *Client) updateAccessStatement(ctx context.Context, bucket, principal, s
 		return c.deleteBucketPolicy(ctx, bucket)
 	}
 	encoded := policy.encode()
-	var compact bytes.Buffer
-	if err := json.Compact(&compact, []byte(encoded)); err != nil {
-		return fmt.Errorf("compact policy for bucket %q: %w: %w", bucket, ErrInvalidPolicy, err)
-	}
-	if compact.Len() > maxPolicySize {
-		return fmt.Errorf("put policy for bucket %q: %w", bucket, ErrPolicyTooLarge)
+	if replacement != nil {
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, []byte(encoded)); err != nil {
+			return fmt.Errorf("compact policy for bucket %q: %w: %w", bucket, ErrInvalidPolicy, err)
+		}
+		if compact.Len() > maxPolicySize {
+			return fmt.Errorf("put policy for bucket %q: %w", bucket, ErrPolicyTooLarge)
+		}
 	}
 	// Send the original formatting so existing statements are preserved byte-for-byte.
 	if err := c.putBucketPolicy(ctx, bucket, encoded); err != nil {

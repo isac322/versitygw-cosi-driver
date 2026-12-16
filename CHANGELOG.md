@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Endpoint URLs reject userinfo, queries, and fragments. The advertised S3
   endpoint and region must each fit in 128 bytes, and encoded COSI parameters
   must fit in 4096 bytes.
-- Policies over 20,480 bytes after JSON compaction are rejected before writing.
+- Grant rejects policies over 20,480 bytes after JSON compaction before writing.
 - Socket startup preserves live listeners, regular files, and symlinks. The
   deployment gives both containers the same `COSI_ENDPOINT`, and the driver
   stops gRPC forcibly if it cannot drain requests within 15 seconds.

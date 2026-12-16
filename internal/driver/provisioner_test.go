@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/aws/smithy-go"
@@ -165,6 +166,60 @@ func TestParametersSizeMatchesProtobuf(t *testing.T) {
 				require.Equal(t, codes.InvalidArgument, status.Code(err))
 				require.ErrorContains(t, validateParameters(params), "4096 bytes")
 			}
+		})
+	}
+}
+
+func TestDeleteAndRevokeParameterSize(t *testing.T) {
+	t.Parallel()
+
+	for _, size := range []int{4096, 4097} {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			t.Parallel()
+
+			const bucket = "test-bucket"
+			// Three tag bytes, five length bytes, and a six-byte key.
+			params := map[string]string{"legacy": strings.Repeat("x", size-14)}
+			deleteReq := &cosi.DriverDeleteBucketRequest{BucketId: bucket, Parameters: params}
+			revokeReq := &cosi.DriverRevokeBucketAccessRequest{
+				AccountId:          "ba-test-account",
+				Protocol:           &cosi.ObjectProtocol{Type: cosi.ObjectProtocol_S3},
+				AuthenticationType: &cosi.AuthenticationType{Type: cosi.AuthenticationType_KEY},
+				Buckets:            []*cosi.DriverRevokeBucketAccessRequest_AccessedBucket{{BucketId: bucket}},
+				Parameters:         params,
+			}
+			require.Equal(t, size, proto.Size(deleteReq)-proto.Size(&cosi.DriverDeleteBucketRequest{BucketId: bucket}))
+
+			var requests atomic.Int32
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				switch {
+				case r.Method == http.MethodDelete && r.URL.Path == "/"+bucket:
+					w.WriteHeader(http.StatusNoContent)
+				case r.Method == http.MethodPatch && r.URL.Path == "/list-users":
+					_, _ = io.WriteString(w, `<ListUserAccountsResult></ListUserAccountsResult>`)
+				case r.Method == http.MethodGet && r.URL.Query().Has("policy"):
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, `<Error><Code>NoSuchBucketPolicy</Code></Error>`)
+				default:
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				}
+			}))
+			t.Cleanup(backend.Close)
+			client := versitygw.NewClient(backend.URL, backend.URL, "test-admin", "test-admin-secret")
+			server := NewProvisionerServer(client, backend.URL, "us-east-1")
+
+			_, deleteErr := server.DriverDeleteBucket(t.Context(), deleteReq)
+			_, revokeErr := server.DriverRevokeBucketAccess(t.Context(), revokeReq)
+			if size > 4096 {
+				require.Equal(t, codes.InvalidArgument, status.Code(deleteErr))
+				require.Equal(t, codes.InvalidArgument, status.Code(revokeErr))
+				require.Zero(t, requests.Load(), "oversize cleanup requests must not reach the gateway")
+				return
+			}
+			require.NoError(t, deleteErr)
+			require.NoError(t, revokeErr)
+			require.EqualValues(t, 3, requests.Load())
 		})
 	}
 }

@@ -214,6 +214,8 @@ Key parameters are listed below. See [`values.yaml`](deploy/helm/versitygw-cosi-
 | `bucketAccessClass.multiBucketAccess` | Allow one claim (`SingleBucket`) or multiple claims (`MultipleBuckets`) per grant | `MultipleBuckets` |
 | `bucketAccessClass.disallowedBucketAccessModes` | Lists of forbidden access modes by category | `{}` |
 
+`versitygw.s3AdvertisedEndpoint` and `versitygw.s3AddressingStyle` require a driver image newer than `0.8.0-rc.1`.
+
 Sidecar leader election is off by default. If you add `--leader-elect` to its arguments, grant its ServiceAccount access to Leases in the sidecar's namespace.
 
 ### Environment Variables

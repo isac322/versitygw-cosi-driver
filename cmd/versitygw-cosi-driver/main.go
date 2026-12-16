@@ -54,7 +54,7 @@ func main() {
 		klog.Fatalf("Failed to listen on %s: %v", socketPath, err)
 	}
 
-	server := grpc.NewServer()
+	server := grpc.NewServer(grpc.ConnectionTimeout(5 * time.Second))
 	cosi.RegisterIdentityServer(server, driver.NewIdentityServer(cfg.DriverName))
 	style := cosi.S3AddressingStyle_PATH
 	if cfg.S3AddressingStyle == "virtual" {

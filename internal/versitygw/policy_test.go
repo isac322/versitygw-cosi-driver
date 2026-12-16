@@ -72,6 +72,35 @@ func TestMatchingSIDDoesNotOverrideForeignPolicy(t *testing.T) {
 	}
 }
 
+func TestRevokeLetsGatewayEvaluateLargePolicy(t *testing.T) {
+	t.Parallel()
+
+	const owned = `{"Sid":"cosibaalice","Effect":"Allow","Principal":{"AWS":"ba-alice"},"Action":"s3:ListBucket","Resource":"arn:aws:s3:::test-bucket"}`
+	foreign := `{"Sid":"foreign","Effect":"Allow","Principal":{"AWS":"ba-other"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::test-bucket/` + strings.Repeat("x", maxPolicySize) + `"}`
+	const prefix = `{"Statement":[`
+	updated := make(chan string, 1)
+	client := newTestS3Client(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			_, _ = io.WriteString(w, prefix+owned+","+foreign+`]}`)
+		case http.MethodPut:
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			updated <- string(body)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	})
+
+	require.NoError(t, client.RemoveAccessStatement(t.Context(), "test-bucket", "ba-alice"))
+	require.Len(t, updated, 1)
+	require.Equal(t, prefix+foreign+`]}`, <-updated) //nolint:testifylint // exact preservation of the foreign statement
+}
+
 func TestPolicySizePreflightUsesCompactBytes(t *testing.T) {
 	t.Parallel()
 
