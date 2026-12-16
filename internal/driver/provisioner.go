@@ -107,12 +107,21 @@ func (s *ProvisionerServer) DriverCreateBucket(ctx context.Context, req *cosi.Dr
 		return nil, err
 	}
 
-	if len(req.GetParameters()) > 0 {
-		return nil, status.Errorf(codes.InvalidArgument, "unsupported parameters: this driver does not accept any parameters")
+	config, err := parseBucketParameters(req.GetParameters())
+	if err != nil {
+		return nil, err
 	}
 
 	if err := s.client.CreateBucket(ctx, req.GetName()); err != nil {
 		return nil, mapToGRPCError(err, "create bucket")
+	}
+	if len(req.GetParameters()) != 0 {
+		if err := s.client.ConfigureBucket(ctx, req.GetName(), config); err != nil {
+			if configErr, ok := errors.AsType[*versitygw.BucketConfigurationNotPersistedError](err); ok {
+				return nil, status.Error(codes.FailedPrecondition, configErr.Error())
+			}
+			return nil, mapToGRPCError(err, "configure bucket")
+		}
 	}
 
 	return &cosi.DriverCreateBucketResponse{
@@ -175,6 +184,15 @@ func (s *ProvisionerServer) DriverGrantBucketAccess(ctx context.Context, req *co
 			return nil, status.Error(codes.InvalidArgument, "accessMode must be full, read-only, write-only, or read-write")
 		}
 	}
+	prefix, hasPrefix := req.GetParameters()["objectPrefix"]
+	if hasPrefix {
+		if !versitygw.ValidObjectPrefix(prefix) {
+			return nil, status.Error(codes.InvalidArgument, "objectPrefix must be a literal directory prefix ending in '/'")
+		}
+		if mode == versitygw.AccessFull {
+			return nil, status.Error(codes.InvalidArgument, "objectPrefix requires accessMode read-only, write-only, or read-write")
+		}
+	}
 
 	lock := s.lockBucketAccess(bucketID)
 	defer s.unlockBucketAccess(bucketID, lock)
@@ -196,13 +214,19 @@ func (s *ProvisionerServer) DriverGrantBucketAccess(ctx context.Context, req *co
 		}
 	}
 
-	if err := s.client.PutBucketPolicy(ctx, bucketID, accountID, mode); err != nil {
+	var policyErr error
+	if hasPrefix {
+		policyErr = s.client.PutPrefixedBucketPolicy(ctx, bucketID, accountID, mode, prefix)
+	} else {
+		policyErr = s.client.PutBucketPolicy(ctx, bucketID, accountID, mode)
+	}
+	if policyErr != nil {
 		if created {
 			if cleanupErr := s.client.DeleteUser(context.WithoutCancel(ctx), accountID); cleanupErr != nil {
 				klog.ErrorS(mapToGRPCError(cleanupErr, "delete user"), "Failed to roll back bucket access user", "accountId", accountID)
 			}
 		}
-		return nil, mapToGRPCError(err, "put bucket policy")
+		return nil, mapToGRPCError(policyErr, "put bucket policy")
 	}
 
 	return &cosi.DriverGrantBucketAccessResponse{
@@ -258,7 +282,9 @@ func (s *ProvisionerServer) DriverRevokeBucketAccess(ctx context.Context, req *c
 	defer s.unlockBucketAccess(bucketID, lock)
 
 	policyErr := s.client.RemoveBucketPolicyPrincipal(ctx, bucketID, accountID)
-	if policyErr != nil && !errors.Is(policyErr, versitygw.ErrPolicyTooLarge) {
+	if policyErr != nil && !errors.Is(policyErr, versitygw.ErrPolicyTooLarge) &&
+		!errors.Is(policyErr, versitygw.ErrBucketPolicyNotPersisted) &&
+		!errors.Is(policyErr, versitygw.ErrPolicyStatementConflict) {
 		return nil, mapToGRPCError(policyErr, "remove bucket policy principal")
 	}
 

@@ -427,7 +427,7 @@ func TestDriverCreateBucketWithParameters(t *testing.T) {
 
 	t.Run("TC-I-005_create_bucket_with_parameters_rejected", func(t *testing.T) {
 		t.Parallel()
-		// The driver does not accept any parameters; must be rejected with INVALID_ARGUMENT.
+		// Unknown BucketClass parameters must be rejected with INVALID_ARGUMENT.
 		_, err := srv.DriverCreateBucket(ctx, &cosi.DriverCreateBucketRequest{
 			Name:       "param-bucket",
 			Parameters: map[string]string{"key1": "value1", "key2": "value2"},

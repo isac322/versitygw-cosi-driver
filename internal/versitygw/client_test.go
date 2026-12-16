@@ -478,9 +478,11 @@ func TestDeleteBucketClassifiesForbidden(t *testing.T) {
 }
 
 type testPolicyStore struct {
-	mu       sync.Mutex
-	document string
-	writes   []string
+	mu               sync.Mutex
+	document         string
+	writes           []string
+	discardWrites    bool
+	readBackOverride string
 }
 
 func newTestPolicyStore(t *testing.T, document string) (*Client, *testPolicyStore) {
@@ -499,6 +501,10 @@ func (s *testPolicyStore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch r.Method {
 	case http.MethodGet:
+		if len(s.writes) != 0 && s.readBackOverride != "" {
+			_, _ = io.WriteString(w, s.readBackOverride)
+			return
+		}
 		if s.document == "" {
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = io.WriteString(w, `<Error><Code>NoSuchBucketPolicy</Code></Error>`)
@@ -511,11 +517,15 @@ func (s *testPolicyStore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		s.document = string(data)
+		if !s.discardWrites {
+			s.document = string(data)
+		}
 		s.writes = append(s.writes, r.Method)
 		w.WriteHeader(http.StatusNoContent)
 	case http.MethodDelete:
-		s.document = ""
+		if !s.discardWrites {
+			s.document = ""
+		}
 		s.writes = append(s.writes, r.Method)
 		w.WriteHeader(http.StatusNoContent)
 	default:

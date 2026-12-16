@@ -166,6 +166,38 @@ namespace, configure its S3 and Admin endpoints with qualified Service names
 as well. Gateway URLs accept only HTTP or HTTPS and cannot include userinfo,
 queries, or fragments.
 
+### Bucket configuration
+
+Set these optional `parameters` in a `BucketClass` (Helm:
+`bucketClass.parameters`). The driver applies them when provisioning a new
+bucket and checks that VersityGW stored them before reporting success.
+
+| Parameter | Accepted value |
+|-----------|----------------|
+| `versioning` | `Enabled` only. On POSIX, configure VersityGW with `--versioning-dir`. Omit to leave versioning unchanged. |
+| `tag.<key>` | One literal tag key per parameter, including any dots in the key. Up to 50 tags; keys are 1–128 UTF-16 code units and values are 0–256. Keys and values accept ASCII letters, digits, spaces, and `+-=._:/@`. Key prefixes `aws:` and `cosi:` are reserved, regardless of case. |
+| `corsRules` | A JSON array of 1 to 100 rules, at most 4 KiB. The driver preserves rule order. |
+
+Each CORS rule requires non-empty `allowedOrigins` and `allowedMethods`
+arrays. Methods must be `GET`, `PUT`, `POST`, `DELETE`, or `HEAD`. A rule can
+also specify `id`, non-empty `allowedHeaders` and `exposeHeaders` arrays, and
+a non-negative integer `maxAgeSeconds`.
+
+```yaml
+parameters:
+  versioning: Enabled
+  tag.team.name: platform
+  tag.billing: ""
+  corsRules: '[{"allowedOrigins":["https://app.example.com"],"allowedMethods":["GET"]}]'
+```
+
+On retries, the driver preserves existing tags whose keys are not in the class.
+The merged tag set must fit within the 50-tag limit.
+
+If the gateway does not support or persist a requested setting, provisioning
+fails with `FailedPrecondition`. The bucket may already exist; COSI can retry
+after you fix the gateway configuration.
+
 ### Bucket access permissions
 
 The default v1alpha1 `full` grant gives the account `s3:*` on the bucket and
@@ -185,6 +217,17 @@ The scoped presets do not grant bucket deletion or changes to bucket policies
 or ACLs. They do not override access granted by other policy statements or
 ACLs. To change an existing workload's permissions or rotate its credentials,
 use a [replacement BucketAccess](docs/credential-rotation.md).
+
+Set `parameters.objectPrefix` (Helm: `bucketAccessClass.parameters.objectPrefix`)
+to grant access under a literal directory, such as `team-a/reports/`. It
+requires an explicit `accessMode` of `read-only`, `write-only`, or `read-write`.
+The prefix is case-sensitive, must end in `/`, and cannot start with `/` or
+contain `*`, `?`, `$`, `\`, `%`, `//`, or `.` or `..` path segments.
+
+Object requests are limited to that prefix. For read-capable grants, list
+objects or versions with the exact prefix or a deeper one, such as
+`Prefix=team-a/reports/`. Bucket-wide multipart upload listing is unavailable
+with a prefix, but permitted multipart operations on individual keys still work.
 
 ## Architecture
 

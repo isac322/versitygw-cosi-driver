@@ -63,7 +63,7 @@ const (
 
 var errInvalidBucketPolicy = errors.New("invalid bucket policy JSON")
 
-// ErrBucketPolicyNotPersisted means the gateway did not return the grant after a successful write.
+// ErrBucketPolicyNotPersisted means the gateway did not return the expected policy after a successful write.
 var ErrBucketPolicyNotPersisted = errors.New("gateway did not persist the bucket policy; check for --nometa or an S3 proxy without a meta bucket")
 
 // ErrGatewayAuth indicates that the gateway rejected the driver's credentials.
@@ -332,6 +332,9 @@ func (c *Client) DeleteBucketPolicy(ctx context.Context, bucket string) error {
 // so the caller can still revoke the user's credentials.
 func (c *Client) RemoveBucketPolicyPrincipal(ctx context.Context, bucket, principal string) error {
 	err := c.removeBucketPolicyPrincipal(ctx, bucket, principal)
+	if errors.Is(err, ErrBucketPolicyNotPersisted) {
+		return err
+	}
 	switch s3ErrorCode(err) {
 	case "NoSuchBucket", "NoSuchBucketPolicy":
 		return nil
@@ -348,15 +351,20 @@ func (c *Client) removeBucketPolicyPrincipal(ctx context.Context, bucket, princi
 		return err
 	}
 
-	changed, err := policy.removePrincipal(bucketResources(bucket), principal)
+	changed, prefixRemoved, err := policy.removePrincipal(bucketResources(bucket), principal)
 	if err != nil || !changed {
 		return err
 	}
 	if len(policy.statements) == 0 {
-		return c.DeleteBucketPolicy(ctx, bucket)
+		err = c.DeleteBucketPolicy(ctx, bucket)
+	} else {
+		// Revocation can shrink a legacy policy even if it is still over the current limit.
+		err = c.writeBucketPolicy(ctx, bucket, policy, false)
 	}
-	// Revocation can shrink a legacy policy even if it is still over the current limit.
-	return c.writeBucketPolicy(ctx, bucket, policy, false)
+	if err != nil || !prefixRemoved {
+		return err
+	}
+	return c.checkPrefixRevocation(ctx, bucket, principal)
 }
 
 type policyObject map[string]json.RawMessage
@@ -454,9 +462,13 @@ func (p *rawBucketPolicy) findGrant(resources []string, principal, scopedSID str
 		if err != nil {
 			return -1, driverPolicyStatement{}, false, err
 		}
+		if matchesJSONString(stmt.fields["Sid"], scopedSID+prefixListSIDSuffix) {
+			return -1, driverPolicyStatement{}, false, ErrPolicyStatementConflict
+		}
 		if matchesJSONString(stmt.fields["Sid"], scopedSID) {
 			if mode == AccessFull {
-				if stmt.matchesAnyScopedGrant(resources, principal) {
+				grant := prefixGrant{bucketARN: resources[0], principal: principal, sid: scopedSID}
+				if stmt.matchesAnyScopedGrant(resources, principal) || grant.owns(&stmt, false) {
 					return -1, driverPolicyStatement{}, false, ErrPolicyStatementConflict
 				}
 				continue
@@ -490,19 +502,32 @@ func (p *rawBucketPolicy) findGrant(resources []string, principal, scopedSID str
 	return index, target, present, nil
 }
 
-func (p *rawBucketPolicy) removePrincipal(resources []string, principal string) (bool, error) {
+func (p *rawBucketPolicy) removePrincipal(resources []string, principal string) (changed, prefixRemoved bool, err error) {
 	remaining := p.statements[:0]
-	changed := false
 	scopedSID := scopedStatementSID(principal)
+	grant := prefixGrant{bucketARN: resources[0], principal: principal, sid: scopedSID}
+	listSID := scopedSID + prefixListSIDSuffix
+	var scopedCount, listCount int
 	for _, raw := range p.statements {
 		stmt, err := readPolicyStatement(raw)
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		switch {
 		case matchesJSONString(stmt.fields["Sid"], scopedSID):
+			scopedCount++
+			if grant.owns(&stmt, false) {
+				changed, prefixRemoved = true, true
+				continue
+			}
 			if stmt.matchesAnyScopedGrant(resources, principal) {
 				changed = true
+				continue
+			}
+		case matchesJSONString(stmt.fields["Sid"], listSID):
+			listCount++
+			if grant.owns(&stmt, true) {
+				changed, prefixRemoved = true, true
 				continue
 			}
 		case stmt.matchesShape(resources, AccessFull, matchesJSONString(stmt.fields["Sid"], driverPolicySID)):
@@ -515,14 +540,17 @@ func (p *rawBucketPolicy) removePrincipal(resources []string, principal string) 
 				stmt.aws = filtered
 				raw, err = stmt.marshal()
 				if err != nil {
-					return false, err
+					return false, false, err
 				}
 			}
 		}
 		remaining = append(remaining, raw)
 	}
+	if prefixRemoved && (scopedCount > 1 || listCount > 1) {
+		return false, false, ErrPolicyStatementConflict
+	}
 	p.statements = remaining
-	return changed, nil
+	return changed, prefixRemoved, nil
 }
 
 func readPolicyStatement(raw json.RawMessage) (driverPolicyStatement, error) {
