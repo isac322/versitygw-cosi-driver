@@ -255,14 +255,16 @@ func (c *Client) PutBucketPolicy(ctx context.Context, bucket, principal string, 
 	}
 
 	resources := bucketResources(bucket)
-	sid := mode.statementSID(principal)
-	index, stmt, present, err := policy.findGrant(resources, principal, sid, mode)
+	scopedSID := scopedStatementSID(principal)
+	index, stmt, present, err := policy.findGrant(resources, principal, scopedSID, mode)
 	if err != nil || present {
 		return err
 	}
 	if index < 0 {
+		sid := driverPolicySID
 		var action any = "s3:*"
 		if mode != AccessFull {
+			sid = scopedSID
 			action = mode.scopedActions()
 		}
 		raw, err := json.Marshal(struct {
@@ -294,16 +296,16 @@ func (c *Client) PutBucketPolicy(ctx context.Context, bucket, principal string, 
 	if err := c.writeBucketPolicy(ctx, bucket, policy, true); err != nil {
 		return err
 	}
-	return c.checkPolicyGrant(ctx, bucket, resources, principal, sid, mode)
+	return c.checkPolicyGrant(ctx, bucket, resources, principal, scopedSID, mode)
 }
 
-func (c *Client) checkPolicyGrant(ctx context.Context, bucket string, resources []string, principal, sid string, mode AccessMode) error {
+func (c *Client) checkPolicyGrant(ctx context.Context, bucket string, resources []string, principal, scopedSID string, mode AccessMode) error {
 	policy, err := c.readBucketPolicy(ctx, bucket)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrBucketPolicyNotPersisted, err)
 	}
 	if policy != nil {
-		_, _, present, err := policy.findGrant(resources, principal, sid, mode)
+		_, _, present, err := policy.findGrant(resources, principal, scopedSID, mode)
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrBucketPolicyNotPersisted, err)
 		}
@@ -445,33 +447,44 @@ func isGatewayPolicyTooLarge(err error) bool {
 	return ok && apiErr.ErrorCode() == tooLarge.Code && apiErr.ErrorMessage() == tooLarge.Description
 }
 
-func (p *rawBucketPolicy) findGrant(resources []string, principal, sid string, mode AccessMode) (index int, target driverPolicyStatement, present bool, err error) {
+func (p *rawBucketPolicy) findGrant(resources []string, principal, scopedSID string, mode AccessMode) (index int, target driverPolicyStatement, present bool, err error) {
 	index = -1
 	for i, raw := range p.statements {
 		stmt, err := readPolicyStatement(raw)
 		if err != nil {
 			return -1, driverPolicyStatement{}, false, err
 		}
-		var matching bool
-		switch {
-		case matchesJSONString(stmt.fields["Sid"], driverPolicySID):
-			if !stmt.matchesShape(resources, AccessFull, true) {
-				return -1, driverPolicyStatement{}, false, ErrPolicyStatementConflict
+		if matchesJSONString(stmt.fields["Sid"], scopedSID) {
+			if mode == AccessFull {
+				if stmt.matchesAnyScopedGrant(resources, principal) {
+					return -1, driverPolicyStatement{}, false, ErrPolicyStatementConflict
+				}
+				continue
 			}
-			matching = mode == AccessFull
-		case mode == AccessFull:
-			matching = stmt.matchesShape(resources, AccessFull, false)
-		case matchesJSONString(stmt.fields["Sid"], sid):
 			if !stmt.matchesScopedGrant(resources, principal, mode) {
 				return -1, driverPolicyStatement{}, false, ErrPolicyStatementConflict
 			}
-			matching = true
+			present = true
+			continue
 		}
-		if matching {
-			present = present || slices.Contains(stmt.aws, principal)
-			if index < 0 {
-				index, target = i, stmt
+
+		fixedSID := matchesJSONString(stmt.fields["Sid"], driverPolicySID)
+		if !stmt.matchesShape(resources, AccessFull, fixedSID) {
+			if fixedSID {
+				return -1, driverPolicyStatement{}, false, ErrPolicyStatementConflict
 			}
+			continue
+		}
+		containsPrincipal := slices.Contains(stmt.aws, principal)
+		if mode != AccessFull {
+			if containsPrincipal {
+				return -1, driverPolicyStatement{}, false, ErrPolicyStatementConflict
+			}
+			continue
+		}
+		present = present || containsPrincipal
+		if index < 0 {
+			index, target = i, stmt
 		}
 	}
 	return index, target, present, nil
@@ -488,9 +501,7 @@ func (p *rawBucketPolicy) removePrincipal(resources []string, principal string) 
 		}
 		switch {
 		case matchesJSONString(stmt.fields["Sid"], scopedSID):
-			if stmt.matchesScopedGrant(resources, principal, AccessReadOnly) ||
-				stmt.matchesScopedGrant(resources, principal, AccessWriteOnly) ||
-				stmt.matchesScopedGrant(resources, principal, AccessReadWrite) {
+			if stmt.matchesAnyScopedGrant(resources, principal) {
 				changed = true
 				continue
 			}
@@ -554,6 +565,12 @@ func (s *driverPolicyStatement) matchesShape(resources []string, mode AccessMode
 
 func (s *driverPolicyStatement) matchesScopedGrant(resources []string, principal string, mode AccessMode) bool {
 	return s.matchesShape(resources, mode, true) && len(s.aws) == 1 && s.aws[0] == principal
+}
+
+func (s *driverPolicyStatement) matchesAnyScopedGrant(resources []string, principal string) bool {
+	return s.matchesScopedGrant(resources, principal, AccessReadOnly) ||
+		s.matchesScopedGrant(resources, principal, AccessWriteOnly) ||
+		s.matchesScopedGrant(resources, principal, AccessReadWrite)
 }
 
 // sameStrings compares sets of unique strings without changing their order.

@@ -19,7 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Leave conflicting bucket policy statements untouched and return `AlreadyExists`
-  on grant. Reject grants that would grow a compacted policy above 20,480
+  on grant, including when the account already has a different access mode.
+  Reject grants that would grow a compacted policy above 20,480
   bytes and roll back a newly created user. During revoke, disable the old
   credentials even if the gateway rejects the smaller policy as too large.
 - Redact gateway error bodies and URLs from gRPC errors. Return

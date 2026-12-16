@@ -45,13 +45,6 @@ func (m AccessMode) scopedActions() []string {
 	}
 }
 
-func (m AccessMode) statementSID(principal string) string {
-	if m == AccessFull {
-		return driverPolicySID
-	}
-	return scopedStatementSID(principal)
-}
-
 func scopedStatementSID(principal string) string {
 	// Hash the account rather than replacing punctuation, which could alias two IDs.
 	hash := sha256.Sum256([]byte(principal))

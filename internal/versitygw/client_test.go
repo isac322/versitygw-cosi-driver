@@ -346,26 +346,63 @@ func TestFixedPolicySIDConflictLeavesStatementUntouched(t *testing.T) {
 	}
 }
 
-func TestRevokeRemovesSharedAndScopedGrant(t *testing.T) {
+func TestScopedGrantConflictsWithExistingWildcardGrant(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name      string
+		sidPrefix string
+	}{
+		{name: "fixed SID", sidPrefix: `"Sid":"VersityGWCOSIDriver",`},
+		{name: "legacy shared"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			policy := `{"Statement":[{` + tc.sidPrefix + `"Effect":"Allow","Action":"s3:*",` +
+				`"Resource":["arn:aws:s3:::test-bucket","arn:aws:s3:::test-bucket/*"],"Principal":{"AWS":["target","keeper"]}}]}`
+			client, store := newTestPolicyStore(t, policy)
+
+			require.ErrorIs(t, client.PutBucketPolicy(t.Context(), "test-bucket", "target", AccessReadOnly), ErrPolicyStatementConflict)
+			actual, writes := store.snapshot()
+			require.Equal(t, policy, actual)
+			require.Empty(t, writes)
+		})
+	}
+}
+
+func TestWildcardGrantConflictsWithExistingScopedGrant(t *testing.T) {
 	t.Parallel()
 
 	client, store := newTestPolicyStore(t, "")
 	ctx := t.Context()
-	for _, user := range []string{"target", "keeper"} {
-		require.NoError(t, client.PutBucketPolicy(ctx, "test-bucket", user, AccessFull))
-	}
+	require.NoError(t, client.PutBucketPolicy(ctx, "test-bucket", "keeper", AccessFull))
 	require.NoError(t, client.PutBucketPolicy(ctx, "test-bucket", "target", AccessWriteOnly))
+	original, _ := store.snapshot()
+	require.Contains(t, original, `"Action":["s3:PutObject","s3:DeleteObject","s3:AbortMultipartUpload","s3:ListMultipartUploadParts","s3:ListBucketMultipartUploads"]`)
+
 	require.NoError(t, client.PutBucketPolicy(ctx, "test-bucket", "target", AccessWriteOnly))
 	require.ErrorIs(t, client.PutBucketPolicy(ctx, "test-bucket", "target", AccessReadOnly), ErrPolicyStatementConflict)
+	require.ErrorIs(t, client.PutBucketPolicy(ctx, "test-bucket", "target", AccessFull), ErrPolicyStatementConflict)
 
 	policy, writes := store.snapshot()
-	require.Len(t, writes, 3, "a scoped replay or conflicting grant must not write")
-	require.Contains(t, policy, `"Action":["s3:PutObject","s3:DeleteObject","s3:AbortMultipartUpload","s3:ListMultipartUploadParts","s3:ListBucketMultipartUploads"]`)
+	require.Equal(t, original, policy)
+	require.Len(t, writes, 2, "a scoped replay or conflicting grant must not write")
+}
 
-	require.NoError(t, client.RemoveBucketPolicyPrincipal(ctx, "test-bucket", "target"))
-	policy, _ = store.snapshot()
-	require.JSONEq(t, `{"Version":"2012-10-17","Statement":[{"Sid":"VersityGWCOSIDriver","Effect":"Allow","Action":"s3:*",`+
-		`"Resource":["arn:aws:s3:::test-bucket","arn:aws:s3:::test-bucket/*"],"Principal":{"AWS":["keeper"]}}]}`, policy)
+func TestRevokeRemovesSharedAndScopedGrant(t *testing.T) {
+	t.Parallel()
+
+	const resources = `"Resource":["arn:aws:s3:::test-bucket","arn:aws:s3:::test-bucket/*"]`
+	const wildcard = `{"Sid":"VersityGWCOSIDriver","Effect":"Allow","Action":"s3:*",` + resources
+	scoped := `{"Sid":` + strconv.Quote(scopedStatementSID("target")) + `,"Effect":"Allow",` + resources +
+		`,"Action":["s3:GetObject","s3:ListBucket","s3:ListBucketVersions","s3:GetObjectVersion","s3:GetBucketLocation"],` +
+		`"Principal":{"AWS":["target"]}}`
+	client, store := newTestPolicyStore(t, `{"Statement":[`+wildcard+`,"Principal":{"AWS":["target","keeper"]}},`+scoped+`]}`)
+
+	require.NoError(t, client.RemoveBucketPolicyPrincipal(t.Context(), "test-bucket", "target"))
+	policy, writes := store.snapshot()
+	require.JSONEq(t, `{"Statement":[`+wildcard+`,"Principal":{"AWS":["keeper"]}}]}`, policy)
+	require.Equal(t, []string{http.MethodPut}, writes)
 }
 
 func TestBucketPolicyCompactedSizeLimit(t *testing.T) {
