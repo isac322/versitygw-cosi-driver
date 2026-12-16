@@ -83,35 +83,110 @@ type accessStatement struct {
 	Principal struct {
 		AWS [1]string `json:"AWS"`
 	} `json:"Principal"`
-	Action   []string `json:"Action"`
-	Resource []string `json:"Resource"`
+	Action    []string         `json:"Action"`
+	Resource  []string         `json:"Resource"`
+	Condition *prefixCondition `json:"Condition,omitempty"`
 }
 
-// SetAccessStatement replaces the principal's driver-owned statement. No actions removes it.
-func (c *Client) SetAccessStatement(ctx context.Context, bucket, principal string, actions, resources []string) error {
+type prefixCondition struct {
+	StringLike prefixMatch
+}
+
+type prefixMatch struct {
+	Prefix [1]string `json:"s3:prefix"`
+}
+
+// AccessPolicy describes the unconditioned actions and optional prefix-scoped listing actions.
+type AccessPolicy struct {
+	Actions      []string
+	Resources    []string
+	ObjectPrefix string
+	ListObjects  bool
+}
+
+// ValidObjectPrefix reports whether prefix is a literal directory prefix.
+func ValidObjectPrefix(prefix string) bool {
+	if !strings.HasSuffix(prefix, "/") || strings.HasPrefix(prefix, "/") ||
+		strings.ContainsAny(prefix, "*?$\\%") || strings.Contains(prefix, "//") {
+		return false
+	}
+	for segment := range strings.SplitSeq(strings.TrimSuffix(prefix, "/"), "/") {
+		if segment == "." || segment == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+type statementGroup struct {
+	sid, listSID string
+	principal    string
+	bucket       string
+	replacements [2]json.RawMessage
+}
+
+func newStatementGroup(bucket, principal string) statementGroup {
 	sid := StatementSID(principal)
-	if len(actions) == 0 {
-		return c.updateAccessStatement(ctx, bucket, principal, sid, nil, false)
-	}
-	if resources == nil {
-		resources = []string{}
-	}
-	statement := accessStatement{SID: sid, Effect: "Allow", Action: actions, Resource: resources}
-	statement.Principal.AWS[0] = principal
-	encoded, err := json.Marshal(statement)
-	if err != nil {
-		return fmt.Errorf("encode access statement for bucket %q: %w", bucket, err)
-	}
-	return c.updateAccessStatement(ctx, bucket, principal, sid, encoded, false)
+	return statementGroup{sid: sid, listSID: sid + "List", bucket: bucket, principal: principal}
 }
 
-// RemoveAccessStatement removes only the principal's driver-owned statement.
+func (g *statementGroup) index(sid string) int {
+	switch sid {
+	case g.sid:
+		return 0
+	case g.listSID:
+		return 1
+	default:
+		return -1
+	}
+}
+
+func (g *statementGroup) empty() bool {
+	return g.replacements[0] == nil && g.replacements[1] == nil
+}
+
+// SetAccessPolicy replaces the principal's driver-owned statement group. No actions removes it.
+func (c *Client) SetAccessPolicy(ctx context.Context, bucket, principal string, policy AccessPolicy) error {
+	group := newStatementGroup(bucket, principal)
+	if len(policy.Actions) != 0 {
+		if policy.Resources == nil {
+			policy.Resources = []string{}
+		}
+		statement := accessStatement{SID: group.sid, Effect: "Allow", Action: policy.Actions, Resource: policy.Resources}
+		statement.Principal.AWS[0] = principal
+		encoded, err := json.Marshal(statement)
+		if err != nil {
+			return fmt.Errorf("encode access statement for bucket %q: %w", bucket, err)
+		}
+		group.replacements[0] = encoded
+	}
+	if policy.ListObjects {
+		statement := accessStatement{
+			SID:       group.listSID,
+			Effect:    "Allow",
+			Action:    []string{auth.ListBucketAction.String(), auth.ListBucketVersionsAction.String()},
+			Resource:  []string{"arn:aws:s3:::" + bucket},
+			Condition: &prefixCondition{StringLike: prefixMatch{Prefix: [1]string{policy.ObjectPrefix + "*"}}},
+		}
+		statement.Principal.AWS[0] = principal
+		encoded, err := json.Marshal(statement)
+		if err != nil {
+			return fmt.Errorf("encode listing statement for bucket %q: %w", bucket, err)
+		}
+		group.replacements[1] = encoded
+	}
+	return c.updateAccessPolicy(ctx, &group, false)
+}
+
+// RemoveAccessPolicy removes only the principal's driver-owned statement group.
 // It leaves malformed policies untouched so account revocation can proceed.
-func (c *Client) RemoveAccessStatement(ctx context.Context, bucket, principal string) error {
-	return c.updateAccessStatement(ctx, bucket, principal, StatementSID(principal), nil, true)
+func (c *Client) RemoveAccessPolicy(ctx context.Context, bucket, principal string) error {
+	group := newStatementGroup(bucket, principal)
+	return c.updateAccessPolicy(ctx, &group, true)
 }
 
-func (c *Client) updateAccessStatement(ctx context.Context, bucket, principal, sid string, replacement json.RawMessage, suppressInvalidPolicy bool) error {
+func (c *Client) updateAccessPolicy(ctx context.Context, group *statementGroup, suppressInvalidPolicy bool) error {
+	bucket := group.bucket
 	key := bucketPolicyKey{endpoint: c.s3Endpoint, bucket: bucket}
 	lock := lockBucketPolicy(key)
 	defer unlockBucketPolicy(key, lock)
@@ -119,13 +194,13 @@ func (c *Client) updateAccessStatement(ctx context.Context, bucket, principal, s
 	policy, err := c.getBucketPolicy(ctx, bucket)
 	var changed bool
 	if err == nil {
-		changed, err = policy.replaceStatement(sid, principal, replacement)
+		changed, err = policy.replaceStatementGroup(group)
 		if err != nil {
 			err = fmt.Errorf("read policy statements for bucket %q: %w", bucket, err)
 		}
 	}
 	if err != nil {
-		if replacement == nil && (errors.Is(err, ErrNoSuchBucket) || suppressInvalidPolicy && errors.Is(err, ErrInvalidPolicy)) {
+		if group.empty() && (errors.Is(err, ErrNoSuchBucket) || suppressInvalidPolicy && errors.Is(err, ErrInvalidPolicy)) {
 			return nil
 		}
 		return err
@@ -148,12 +223,12 @@ func (c *Client) updateAccessStatement(ctx context.Context, bucket, principal, s
 	}
 	// Send the original formatting so existing statements are preserved byte-for-byte.
 	if err := c.putBucketPolicy(ctx, bucket, encoded); err != nil {
-		if replacement == nil && errors.Is(err, ErrNoSuchBucket) {
+		if group.empty() && errors.Is(err, ErrNoSuchBucket) {
 			return nil
 		}
 		return err
 	}
-	if replacement == nil {
+	if group.empty() {
 		return nil
 	}
 
@@ -161,22 +236,20 @@ func (c *Client) updateAccessStatement(ctx context.Context, bucket, principal, s
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrPolicyVerification, err)
 	}
-	matched, count, err := persisted.matchingStatements(sid)
+	matches, err := persisted.matchesStatementGroup(group)
 	if err != nil {
 		return fmt.Errorf("verify policy for bucket %q: %w: %w", bucket, ErrPolicyVerification, err)
 	}
-	if count == 1 && equalPolicyStatements(matched, replacement) {
+	if matches {
 		return nil
 	}
-	if count == 0 {
-		// A gateway can drop the SID without dropping the account reference.
-		referenced, err := persisted.referencesPrincipal(principal)
-		if err != nil {
-			return fmt.Errorf("verify policy for bucket %q: %w: %w", bucket, ErrPolicyVerification, err)
-		}
-		if !referenced {
-			return fmt.Errorf("verify policy for bucket %q: %w", bucket, ErrPolicyNotPersisted)
-		}
+	// A gateway can drop a SID without dropping the account reference.
+	referenced, err := persisted.referencesPrincipal(group.principal)
+	if err != nil {
+		return fmt.Errorf("verify policy for bucket %q: %w: %w", bucket, ErrPolicyVerification, err)
+	}
+	if !referenced {
+		return fmt.Errorf("verify policy for bucket %q: %w", bucket, ErrPolicyNotPersisted)
 	}
 	return fmt.Errorf("verify policy for bucket %q: %w: %w", bucket, ErrPolicyNotPersisted, ErrPolicyVerification)
 }
@@ -257,47 +330,56 @@ func decodeBucketPolicy(body string) (policyDocument, error) {
 	return policy, nil
 }
 
-func (p *policyDocument) replaceStatement(sid, principal string, replacement json.RawMessage) (bool, error) {
+func (p *policyDocument) replaceStatementGroup(group *statementGroup) (bool, error) {
 	updated := p.statements[:0]
-	found, changed := false, false
+	var found [2]bool
+	changed := false
 	for _, statement := range p.statements {
-		currentSID, err := decodeStatementSID(statement)
+		sid, err := decodeStatementSID(statement)
 		if err != nil {
 			return false, err
 		}
-		if currentSID != sid {
+		index := group.index(sid)
+		if index < 0 {
 			updated = append(updated, statement)
 			continue
 		}
-		if !ownsStatement(statement, principal) {
+		replacement := group.replacements[index]
+		if !group.ownsStatement(statement, index) {
 			if replacement != nil {
 				return false, ErrPolicyStatementConflict
 			}
 			updated = append(updated, statement)
 			continue
 		}
-		if !found && replacement != nil {
+		if !found[index] && replacement != nil {
 			updated = append(updated, replacement)
-			changed = !bytes.Equal(statement, replacement)
+			changed = changed || !bytes.Equal(statement, replacement)
 		} else {
 			changed = true
 		}
-		found = true
+		found[index] = true
 	}
-	if !found && replacement != nil {
-		updated = append(updated, replacement)
-		changed = true
+	for index, replacement := range group.replacements {
+		if !found[index] && replacement != nil {
+			updated = append(updated, replacement)
+			changed = true
+		}
 	}
 	p.statements = updated
 	return changed, nil
 }
 
-func ownsStatement(statement json.RawMessage, principal string) bool {
+func (g *statementGroup) ownsStatement(statement json.RawMessage, index int) bool {
 	fields := uniqueObjectFields(statement)
 	// Reject ambiguous aliases as well as exact matches for unsupported fields.
 	for field := range fields {
 		switch strings.ToLower(field) {
-		case "condition", "notprincipal", "notaction", "notresource":
+		case "condition":
+			if field != "Condition" || index != 1 {
+				return false
+			}
+		case "notprincipal", "notaction", "notresource":
 			return false
 		case "sid", "effect", "principal", "action", "resource":
 			switch field {
@@ -318,11 +400,38 @@ func ownsStatement(statement json.RawMessage, principal string) bool {
 		return false
 	}
 	var single string
-	if json.Unmarshal(principals["AWS"], &single) == nil && single == principal {
-		return true
+	if json.Unmarshal(principals["AWS"], &single) != nil {
+		var list []string
+		if json.Unmarshal(principals["AWS"], &list) != nil || len(list) != 1 {
+			return false
+		}
+		single = list[0]
 	}
-	var list []string
-	return json.Unmarshal(principals["AWS"], &list) == nil && len(list) == 1 && list[0] == principal
+	return single == g.principal && (index == 0 || g.ownsListing(fields))
+}
+
+func (g *statementGroup) ownsListing(fields map[string]json.RawMessage) bool {
+	// A List SID alone does not establish ownership. Match the form the driver writes.
+	var actions, resources, patterns []string
+	condition := uniqueObjectFields(fields["Condition"])
+	like := uniqueObjectFields(condition["StringLike"])
+	if len(condition) != 1 || len(like) != 1 ||
+		json.Unmarshal(like["s3:prefix"], &patterns) != nil || len(patterns) != 1 {
+		return false
+	}
+	prefix, ok := strings.CutSuffix(patterns[0], "*")
+	if !ok || !ValidObjectPrefix(prefix) {
+		return false
+	}
+	if json.Unmarshal(fields["Resource"], &resources) != nil || len(resources) != 1 ||
+		resources[0] != "arn:aws:s3:::"+g.bucket {
+		return false
+	}
+	if json.Unmarshal(fields["Action"], &actions) != nil || len(actions) != 2 {
+		return false
+	}
+	bucket, versions := auth.ListBucketAction.String(), auth.ListBucketVersionsAction.String()
+	return actions[0] == bucket && actions[1] == versions || actions[0] == versions && actions[1] == bucket
 }
 
 // uniqueObjectFields returns nil for non-objects or duplicate keys; neither can prove ownership.
@@ -348,18 +457,28 @@ func uniqueObjectFields(raw json.RawMessage) map[string]json.RawMessage {
 	return fields
 }
 
-func (p *policyDocument) matchingStatements(sid string) (matched json.RawMessage, count int, err error) {
+func (p *policyDocument) matchesStatementGroup(group *statementGroup) (bool, error) {
+	var found [2]bool
 	for _, statement := range p.statements {
-		currentSID, err := decodeStatementSID(statement)
+		sid, err := decodeStatementSID(statement)
 		if err != nil {
-			return nil, 0, err
+			return false, err
 		}
-		if currentSID == sid {
-			matched = statement
-			count++
+		index := group.index(sid)
+		if index < 0 {
+			continue
 		}
+		want := group.replacements[index]
+		if want == nil && !group.ownsStatement(statement, index) {
+			continue
+		}
+		if want == nil || found[index] || !equalPolicyStatements(statement, want) {
+			return false, nil
+		}
+		found[index] = true
 	}
-	return matched, count, nil
+	return found[0] == (group.replacements[0] != nil) &&
+		found[1] == (group.replacements[1] != nil), nil
 }
 
 func (p *policyDocument) referencesPrincipal(principal string) (bool, error) {

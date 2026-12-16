@@ -203,7 +203,9 @@ func TestClientPolicyTooLarge(t *testing.T) {
 	for i := range resources {
 		resources[i] = fmt.Sprintf("arn:aws:s3:::%s/prefix-%03d/*", bucket, i)
 	}
-	err = client.SetAccessStatement(t.Context(), bucket, principal, []string{"s3:GetObject"}, resources)
+	err = client.SetAccessPolicy(t.Context(), bucket, principal, versitygw.AccessPolicy{
+		Actions: []string{"s3:GetObject"}, Resources: resources,
+	})
 	require.ErrorIs(t, err, versitygw.ErrPolicyTooLarge)
 	require.Equal(t, before, getClientTestPolicy(t, admin, bucket))
 }

@@ -5,6 +5,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	cosi "sigs.k8s.io/container-object-storage-interface/proto"
+
+	"github.com/isac322/versitygw-cosi-driver/internal/versitygw"
 )
 
 var (
@@ -88,7 +90,7 @@ func validateAccessBuckets(buckets []*cosi.DriverGrantBucketAccessRequest_Access
 	return nil
 }
 
-func policyStatementForModes(bucket *cosi.DriverGrantBucketAccessRequest_AccessRequestedBucket) (actions, resources []string) {
+func policyForModes(bucket *cosi.DriverGrantBucketAccessRequest_AccessRequestedBucket, prefix string) versitygw.AccessPolicy {
 	data := bucket.GetObjectDataAccessMode().GetMode()
 	objectMetadata := bucket.GetObjectMetadataAccessMode().GetMode()
 	bucketMetadata := bucket.GetBucketMetadataAccessMode().GetMode()
@@ -113,17 +115,27 @@ func policyStatementForModes(bucket *cosi.DriverGrantBucketAccessRequest_AccessR
 		}
 	}
 	if count == 0 {
-		return nil, nil
+		return versitygw.AccessPolicy{}
 	}
 
-	actions = make([]string, 0, count)
+	policy := versitygw.AccessPolicy{Actions: make([]string, 0, count), ObjectPrefix: prefix}
 	var needsBucketARN, needsObjectARN bool
 	for _, grant := range grants {
 		if !grant.enabled {
 			continue
 		}
 		for _, action := range grant.actions {
-			actions = append(actions, action.String())
+			if prefix != "" {
+				switch action {
+				case auth.ListBucketAction, auth.ListBucketVersionsAction:
+					policy.ListObjects = true
+					continue
+				case auth.ListBucketMultipartUploadsAction:
+					continue
+				default:
+				}
+			}
+			policy.Actions = append(policy.Actions, action.String())
 			if !needsBucketARN || !needsObjectARN {
 				// All entries are explicit actions; IsObjectAction returns nil only for s3:*.
 				if *action.IsObjectAction() {
@@ -138,12 +150,13 @@ func policyStatementForModes(bucket *cosi.DriverGrantBucketAccessRequest_AccessR
 	arn := "arn:aws:s3:::" + bucket.GetBucketId()
 	switch {
 	case needsBucketARN && needsObjectARN:
-		return actions, []string{arn, arn + "/*"}
+		policy.Resources = []string{arn, arn + "/" + prefix + "*"}
 	case needsObjectARN:
-		return actions, []string{arn + "/*"}
-	default:
-		return actions, []string{arn}
+		policy.Resources = []string{arn + "/" + prefix + "*"}
+	case needsBucketARN:
+		policy.Resources = []string{arn}
 	}
+	return policy
 }
 
 func canRead(mode cosi.AccessMode_Mode) bool {

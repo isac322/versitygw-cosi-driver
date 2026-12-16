@@ -81,7 +81,11 @@ func (s *ProvisionerServer) unlockAccount(accountID string, lock *accountLock) {
 // DriverCreateBucket provisions the specified bucket if it is not already owned by the driver.
 func (s *ProvisionerServer) DriverCreateBucket(ctx context.Context, req *cosi.DriverCreateBucketRequest) (*cosi.DriverCreateBucketResponse, error) {
 	bucket := req.GetBucketId()
-	if err := validateBucketRequest(bucket, req.GetProtocols(), req.GetParameters()); err != nil {
+	if err := validateBucketName(bucket); err != nil {
+		return nil, err
+	}
+	bucketCfg, err := parseBucketOptions(req.GetProtocols(), req.GetParameters())
+	if err != nil {
 		return nil, err
 	}
 	klog.FromContext(ctx).V(4).Info("DriverCreateBucket", "bucketId", bucket)
@@ -89,17 +93,30 @@ func (s *ProvisionerServer) DriverCreateBucket(ctx context.Context, req *cosi.Dr
 	if err := s.client.CreateBucket(ctx, bucket); err != nil {
 		return nil, bucketRPCError(ctx, err, "create bucket", bucket)
 	}
+	if err := s.client.ApplyBucketConfiguration(ctx, bucket, bucketCfg); err != nil {
+		return nil, bucketRPCError(ctx, err, "configure bucket", bucket)
+	}
 	return &cosi.DriverCreateBucketResponse{BucketInfo: s.bucketInfo(bucket)}, nil
 }
 
 // DriverGetBucket describes an existing bucket without provisioning it.
 func (s *ProvisionerServer) DriverGetBucket(ctx context.Context, req *cosi.DriverGetBucketRequest) (*cosi.DriverGetBucketResponse, error) {
 	bucket := req.GetBucketId()
-	if err := validateBucketRequest(bucket, req.GetProtocols(), req.GetParameters()); err != nil {
+	if err := validateBucketName(bucket); err != nil {
+		return nil, err
+	}
+	bucketCfg, err := parseBucketOptions(req.GetProtocols(), req.GetParameters())
+	if err != nil {
 		return nil, err
 	}
 	if err := s.client.HeadBucket(ctx, bucket); err != nil {
 		return nil, bucketRPCError(ctx, err, "get bucket", bucket)
+	}
+	if err := s.client.CheckBucketConfiguration(ctx, bucket, bucketCfg); err != nil {
+		if errors.Is(err, versitygw.ErrBucketConfigurationMismatch) {
+			return nil, status.Error(codes.AlreadyExists, "existing bucket does not match the requested configuration")
+		}
+		return nil, bucketRPCError(ctx, err, "check existing bucket configuration", bucket)
 	}
 	return &cosi.DriverGetBucketResponse{BucketInfo: s.bucketInfo(bucket)}, nil
 }
@@ -127,7 +144,14 @@ func (s *ProvisionerServer) DriverGrantBucketAccess(ctx context.Context, req *co
 	if err := validateAccountID(accountID); err != nil {
 		return nil, err
 	}
-	if err := validateGrantOptions(req.GetProtocol(), req.GetAuthenticationType(), req.GetParameters()); err != nil {
+	if err := validateProtocol(req.GetProtocol()); err != nil {
+		return nil, err
+	}
+	if err := validateAuthenticationType(req.GetAuthenticationType()); err != nil {
+		return nil, err
+	}
+	prefix, err := parseAccessOptions(req.GetParameters())
+	if err != nil {
 		return nil, err
 	}
 	buckets := req.GetBuckets()
@@ -158,14 +182,14 @@ func (s *ProvisionerServer) DriverGrantBucketAccess(ctx context.Context, req *co
 	granted := make([]*cosi.DriverGrantBucketAccessResponse_AccessGrantedBucket, 0, len(buckets))
 	for _, bucket := range buckets {
 		id := bucket.GetBucketId()
-		actions, resources := policyStatementForModes(bucket)
-		if err := s.client.SetAccessStatement(ctx, id, accountID, actions, resources); err != nil {
+		policy := policyForModes(bucket, prefix)
+		if err := s.client.SetAccessPolicy(ctx, id, accountID, policy); err != nil {
 			if created && !persistedAny && canRollbackAccessAccount(err) {
 				s.rollbackAccessAccount(ctx, accountID)
 			}
 			return nil, bucketRPCError(ctx, err, "set access statement", id)
 		}
-		persistedAny = persistedAny || len(actions) > 0
+		persistedAny = persistedAny || len(policy.Actions) > 0 || policy.ListObjects
 		granted = append(granted, &cosi.DriverGrantBucketAccessResponse_AccessGrantedBucket{
 			BucketId:   id,
 			BucketInfo: s.bucketInfo(id),
@@ -229,7 +253,7 @@ func (s *ProvisionerServer) DriverRevokeBucketAccess(ctx context.Context, req *c
 	}
 
 	for _, id := range bucketIDs {
-		if err := s.client.RemoveAccessStatement(ctx, id, accountID); err != nil && !errors.Is(err, versitygw.ErrNoSuchBucket) {
+		if err := s.client.RemoveAccessPolicy(ctx, id, accountID); err != nil && !errors.Is(err, versitygw.ErrNoSuchBucket) {
 			return nil, bucketRPCError(ctx, err, "remove access statement", id)
 		}
 	}
@@ -297,32 +321,6 @@ func (s *ProvisionerServer) rollbackAccessAccount(ctx context.Context, accountID
 	}
 }
 
-func validateBucketRequest(bucket string, protocols []*cosi.ObjectProtocol, parameters map[string]string) error {
-	if err := validateBucketName(bucket); err != nil {
-		return err
-	}
-	return validateBucketOptions(protocols, parameters)
-}
-
-func validateBucketOptions(protocols []*cosi.ObjectProtocol, parameters map[string]string) error {
-	for _, protocol := range protocols {
-		if err := validateProtocol(protocol); err != nil {
-			return err
-		}
-	}
-	return validateParameters(parameters)
-}
-
-func validateGrantOptions(protocol *cosi.ObjectProtocol, authentication *cosi.AuthenticationType, parameters map[string]string) error {
-	if err := validateProtocol(protocol); err != nil {
-		return err
-	}
-	if err := validateAuthenticationType(authentication); err != nil {
-		return err
-	}
-	return validateParameters(parameters)
-}
-
 func validateProtocol(protocol *cosi.ObjectProtocol) error {
 	if protocol.GetType() != cosi.ObjectProtocol_S3 {
 		return status.Error(codes.InvalidArgument, "only the S3 object protocol is supported")
@@ -333,16 +331,6 @@ func validateProtocol(protocol *cosi.ObjectProtocol) error {
 func validateAuthenticationType(authentication *cosi.AuthenticationType) error {
 	if authentication.GetType() != cosi.AuthenticationType_KEY {
 		return status.Error(codes.InvalidArgument, "only KEY authentication is supported")
-	}
-	return nil
-}
-
-func validateParameters(parameters map[string]string) error {
-	if err := validateParametersSize(parameters); err != nil {
-		return err
-	}
-	if len(parameters) != 0 {
-		return status.Error(codes.InvalidArgument, "this driver does not accept parameters")
 	}
 	return nil
 }
@@ -381,6 +369,8 @@ func bucketErrorDetails(err error) (code codes.Code, message string) {
 		return backendCode(err), "could not verify bucket policy after writing it"
 	case errors.Is(err, versitygw.ErrPolicyNotPersisted):
 		return codes.FailedPrecondition, "gateway did not persist bucket policy"
+	case errors.Is(err, versitygw.ErrBucketConfigurationMismatch):
+		return codes.FailedPrecondition, "gateway did not confirm the requested bucket configuration"
 	case errors.Is(err, versitygw.ErrPolicyStatementConflict):
 		return codes.AlreadyExists, "bucket policy statement with matching SID is not owned by the driver"
 	case errors.Is(err, versitygw.ErrInvalidPolicy):

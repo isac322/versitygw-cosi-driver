@@ -280,8 +280,9 @@ func TestClientPolicyPreservesUnmanaged(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, initial, getClientTestPolicy(t, admin, bucket)) //nolint:testifylint // byte-for-byte preservation is the property under test
 
-	require.NoError(t, client.SetAccessStatement(t.Context(), bucket, principal,
-		[]string{"s3:PutObject"}, []string{"arn:aws:s3:::operator-policy/*"}))
+	require.NoError(t, client.SetAccessPolicy(t.Context(), bucket, principal, versitygw.AccessPolicy{
+		Actions: []string{"s3:PutObject"}, Resources: []string{"arn:aws:s3:::operator-policy/*"},
+	}))
 	var policy struct {
 		Statement []json.RawMessage
 	}
@@ -294,7 +295,7 @@ func TestClientPolicyPreservesUnmanaged(t *testing.T) {
 	_, err = user.PutObject(t.Context(), &input)
 	require.NoError(t, err)
 
-	require.NoError(t, client.RemoveAccessStatement(t.Context(), bucket, principal))
+	require.NoError(t, client.RemoveAccessPolicy(t.Context(), bucket, principal))
 	require.Equal(t, initial, getClientTestPolicy(t, admin, bucket)) //nolint:testifylint // byte-for-byte preservation is the property under test
 	input.Body = strings.NewReader("revoked")
 	_, err = user.PutObject(t.Context(), &input)

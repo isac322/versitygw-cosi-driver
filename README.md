@@ -88,7 +88,7 @@ Use an overlay to change the endpoints or the Secret reference.
 
 ### 3. Create a bucket
 
-Both installers create the following classes by default. If you need another policy, create a class with a new name; class specs are immutable. Leave `spec.parameters` unset because the driver rejects non-empty class parameters.
+Both installers create the following classes by default. To request different settings, create a class with a new name; class specs are immutable.
 
 ```yaml
 apiVersion: objectstorage.k8s.io/v1alpha2
@@ -129,6 +129,29 @@ kubectl wait -n default --for=jsonpath='{.status.readyToUse}'=true \
 ```
 
 For dynamic provisioning, the Kubernetes `Bucket` name and the physical S3 bucket name are both `bc-<claimUID>`. `BucketClaim.status.boundBucketName` identifies the Kubernetes object; `Bucket.status.bucketID` identifies the S3 bucket.
+
+#### BucketClass parameters
+
+All parameters are optional strings under `spec.parameters`. Unknown keys are rejected, and the encoded map must fit in 4 KiB.
+
+| Parameter | Accepted values |
+|-----------|-----------------|
+| `versioning` | `Enabled`. VersityGW's POSIX backend requires `--versioning-dir`. Omit the parameter to leave versioning unchanged. |
+| `tag.<key>` | A bucket tag. The suffix after `tag.` is the literal key, including any dots. Set at most 50 tags. Keys must be 1–128 UTF-16 code units, and values 0–256. Use ASCII letters, digits, spaces, and `+ - = . _ : / @`. Keys must not start with `aws:` or `cosi:`, regardless of case. |
+| `corsRules` | A JSON array of 1–100 rules, in evaluation order. Each rule requires non-empty `allowedOrigins` and `allowedMethods` arrays. Methods are `GET`, `PUT`, `POST`, `DELETE`, or `HEAD`. Optional fields are `allowedHeaders`, `exposeHeaders`, `id`, and a non-negative integer `maxAgeSeconds`. |
+
+For example, a `BucketClass` can set:
+
+```yaml
+  parameters:
+    versioning: Enabled
+    tag.team.name: analytics
+    tag.classified: ""
+    corsRules: >-
+      [{"allowedOrigins":["https://app.example.com"],"allowedMethods":["GET"]}]
+```
+
+The driver reads back requested settings before reporting a dynamically provisioned bucket ready. For a static import, the settings are assertions: the driver checks the existing versioning status, requested tag values, and ordered CORS rules without modifying the bucket. Additional tags do not prevent import.
 
 ### 4. Get credentials
 
@@ -190,6 +213,12 @@ Each `bucketClaims` entry must set at least one access mode. Modes are independe
 | `bucketMetadata` | Read tags, versioning, CORS, object lock, ownership controls, ACL, and location | Set tags, versioning, CORS, and object lock |
 
 The driver never grants bucket creation or deletion, bucket policy or ACL writes, or listing all buckets. Some S3 operations require permissions from more than one category. Use `spec.disallowedBucketAccessModes` on a `BucketAccessClass` to forbid specific modes by category.
+
+#### BucketAccessClass parameters
+
+Set `spec.parameters.objectPrefix` to restrict object permissions to a literal, case-sensitive directory such as `team-a/`. It must end in `/` and cannot start with `/` or contain `*`, `?`, `$`, `\`, `%`, empty segments, `.` segments, or `..` segments. The same prefix applies to every bucket in the grant.
+
+Object and version listings must request a prefix within that directory (for example `Prefix=team-a/`). These grants do not allow bucket-wide multipart upload listings; operations on individual uploads remain scoped to the object prefix. Bucket metadata permissions still apply to the whole bucket.
 
 ## Configuration
 

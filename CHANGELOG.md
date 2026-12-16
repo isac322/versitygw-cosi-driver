@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   workloads. Management traffic still uses the configured S3 API endpoint
   with path-style addressing.
 - Document how to rotate credentials with a replacement `BucketAccess`.
+- Configure bucket versioning, tags, and CORS through `BucketClass` parameters.
+  Provisioning preserves unrelated tags, and static imports verify requested
+  settings without modifying the bucket.
+- Scope object access and listings to a literal directory with the
+  `BucketAccessClass` `objectPrefix` parameter.
 
 ### Fixed
 

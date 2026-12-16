@@ -82,14 +82,14 @@ func TestPolicyStatementForModes(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			actions, resources := policyStatementForModes(&cosi.DriverGrantBucketAccessRequest_AccessRequestedBucket{
+			policy := policyForModes(&cosi.DriverGrantBucketAccessRequest_AccessRequestedBucket{
 				BucketId:                 "example-bucket",
 				ObjectDataAccessMode:     &cosi.AccessMode{Mode: tt.dataMode},
 				ObjectMetadataAccessMode: &cosi.AccessMode{Mode: tt.objectMode},
 				BucketMetadataAccessMode: &cosi.AccessMode{Mode: tt.bucketMode},
-			})
-			require.ElementsMatch(t, tt.wantActions, actions)
-			require.ElementsMatch(t, tt.wantResources, resources)
+			}, "")
+			require.ElementsMatch(t, tt.wantActions, policy.Actions)
+			require.ElementsMatch(t, tt.wantResources, policy.Resources)
 		})
 	}
 }
@@ -164,7 +164,8 @@ func TestParametersSizeMatchesProtobuf(t *testing.T) {
 				require.NoError(t, err)
 			} else {
 				require.Equal(t, codes.InvalidArgument, status.Code(err))
-				require.ErrorContains(t, validateParameters(params), "4096 bytes")
+				_, err := parseBucketOptions(nil, params)
+				require.ErrorContains(t, err, "4096 bytes")
 			}
 		})
 	}
