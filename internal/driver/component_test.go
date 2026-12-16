@@ -47,6 +47,7 @@ type mockS3Handler struct {
 	onGetBucketPolicy    func(bucket string) (int, string)
 	onPutBucketPolicy    func(bucket, policy string) (int, string)
 	onDeleteBucketPolicy func(bucket string) (int, string)
+	onBucketConfig       func(method, query string) (int, string)
 }
 
 func (h *mockS3Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -73,6 +74,8 @@ func (h *mockS3Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var resp string
 
 	switch {
+	case h.onBucketConfig != nil && (r.URL.Query().Has("versioning") || r.URL.Query().Has("tagging") || r.URL.Query().Has("cors")):
+		code, resp = h.onBucketConfig(r.Method, r.URL.RawQuery)
 	case r.Method == http.MethodPut && !hasPolicy:
 		if h.onCreateBucket != nil {
 			code, resp = h.onCreateBucket(bucket)
@@ -384,8 +387,7 @@ func TestDriverCreateBucket(t *testing.T) {
 		t.Parallel()
 		env := setupComponentTest(t, &mockS3Handler{}, &mockAdminHandler{})
 
-		// The driver does not accept any parameters; requests with parameters
-		// must be rejected with INVALID_ARGUMENT.
+		// Unknown BucketClass parameters must be rejected with INVALID_ARGUMENT.
 		_, err := env.srv.DriverCreateBucket(context.Background(), &cosi.DriverCreateBucketRequest{
 			Name:       "param-bucket",
 			Parameters: map[string]string{"key": "value"},
@@ -850,8 +852,7 @@ func TestDriverGrantBucketAccess(t *testing.T) {
 		t.Parallel()
 		env := setupComponentTest(t, &mockS3Handler{}, &mockAdminHandler{})
 
-		// Verify the request with parameters is accepted and does not cause errors.
-		// The current driver does not use parameters, but the request should succeed.
+		// Unknown BucketAccessClass parameters are ignored for compatibility.
 		resp, err := env.srv.DriverGrantBucketAccess(context.Background(), &cosi.DriverGrantBucketAccessRequest{
 			BucketId:           "test-bucket",
 			Name:               "user1",

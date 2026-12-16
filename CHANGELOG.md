@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   presets. Omitted `accessMode` and `full` keep the existing wildcard grant.
 - Support `COSI_ENDPOINT` and document rotating credentials with a replacement
   BucketAccess.
+- Configure bucket versioning, tags, and CORS through BucketClass parameters.
+  Provisioning succeeds only after VersityGW confirms the requested settings.
+- Limit read-only, write-only, and read-write grants to a literal object
+  directory with the BucketAccessClass `objectPrefix` parameter.
 
 ### Fixed
 
