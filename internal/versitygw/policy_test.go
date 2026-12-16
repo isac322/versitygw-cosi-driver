@@ -12,6 +12,73 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestPrefixPolicyGroupPersistence(t *testing.T) {
+	t.Parallel()
+
+	const (
+		bucket    = "test-bucket"
+		principal = "ba-alice"
+		object    = `{"Sid":"cosibaalice","Effect":"Allow","Principal":{"AWS":["ba-alice"]},"Action":["s3:GetObject"],"Resource":["arn:aws:s3:::test-bucket/team-a/*"]}`
+		list      = `{"Sid":"cosibaaliceList","Effect":"Allow","Principal":{"AWS":["ba-alice"]},"Action":["s3:ListBucket","s3:ListBucketVersions"],"Resource":["arn:aws:s3:::test-bucket"],"Condition":{"StringLike":{"s3:prefix":["team-a/*"]}}}`
+	)
+	for _, tt := range []struct {
+		name, readBack string
+		partial        bool
+	}{
+		{"both persisted", object + "," + list, false},
+		{"object only", object, true},
+		{"listing only", list, true},
+		{"wrong listing scope", object + "," + strings.ReplaceAll(list, "team-a/", "team-b/"), true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var pending atomic.Bool
+			writes := make(chan string, 1)
+			client := newTestS3Client(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method {
+				case http.MethodGet:
+					if !pending.Load() {
+						writeS3Error(w, http.StatusNotFound, "NoSuchBucketPolicy", "Missing policy")
+						return
+					}
+					_, _ = io.WriteString(w, `{"Statement":[`+tt.readBack+`]}`)
+				case http.MethodPut:
+					body, err := io.ReadAll(r.Body)
+					if err != nil {
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					select {
+					case writes <- string(body):
+					default:
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					pending.Store(true)
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				}
+			})
+			err := client.SetAccessPolicy(t.Context(), bucket, principal, AccessPolicy{
+				Actions:      []string{"s3:GetObject"},
+				Resources:    []string{"arn:aws:s3:::test-bucket/team-a/*"},
+				ObjectPrefix: "team-a/",
+				ListObjects:  true,
+			})
+			if tt.partial {
+				require.ErrorIs(t, err, ErrPolicyNotPersisted)
+				require.ErrorIs(t, err, ErrPolicyVerification, "partial persistence must prevent account rollback")
+			} else {
+				require.NoError(t, err)
+			}
+			require.Len(t, writes, 1)
+			require.JSONEq(t, `{"Version":"2012-10-17","Statement":[`+object+`,`+list+`]}`, <-writes)
+		})
+	}
+}
+
 func TestMatchingSIDDoesNotOverrideForeignPolicy(t *testing.T) {
 	t.Parallel()
 
@@ -61,11 +128,13 @@ func TestMatchingSIDDoesNotOverrideForeignPolicy(t *testing.T) {
 				}
 			})
 
-			err := client.SetAccessStatement(t.Context(), bucket, principal, []string{"s3:GetObject"}, []string{"arn:aws:s3:::test-bucket/*"})
+			err := client.SetAccessPolicy(t.Context(), bucket, principal, AccessPolicy{
+				Actions: []string{"s3:GetObject"}, Resources: []string{"arn:aws:s3:::test-bucket/*"},
+			})
 			require.ErrorIs(t, err, ErrPolicyStatementConflict)
 			require.Zero(t, writes.Load(), "grant must not write any part of the conflicting policy")
 
-			require.NoError(t, client.RemoveAccessStatement(t.Context(), bucket, principal))
+			require.NoError(t, client.RemoveAccessPolicy(t.Context(), bucket, principal))
 			require.Equal(t, prefix+foreign+`]}`, *stored.Load()) //nolint:testifylint // exact preservation of the foreign statement
 			require.EqualValues(t, 1, writes.Load())
 		})
@@ -110,12 +179,12 @@ func TestOversizePolicyWhenRemovingStatement(t *testing.T) {
 			})
 
 			if grant {
-				require.ErrorIs(t, client.SetAccessStatement(t.Context(), bucket, principal, nil, nil), ErrPolicyTooLarge)
+				require.ErrorIs(t, client.SetAccessPolicy(t.Context(), bucket, principal, AccessPolicy{}), ErrPolicyTooLarge)
 				require.Empty(t, updated, "grant must not PUT an oversized policy")
 				return
 			}
 
-			require.NoError(t, client.RemoveAccessStatement(t.Context(), bucket, principal))
+			require.NoError(t, client.RemoveAccessPolicy(t.Context(), bucket, principal))
 			require.Len(t, updated, 1)
 			require.Equal(t, prefix+foreign+`]}`, <-updated) //nolint:testifylint // exact preservation of the foreign statement
 		})
@@ -159,7 +228,9 @@ func TestPolicySizePreflightUsesCompactBytes(t *testing.T) {
 				}
 			})
 
-			err := client.SetAccessStatement(t.Context(), bucket, principal, []string{"s3:ListBucket"}, []string{"arn:aws:s3:::test-bucket"})
+			err := client.SetAccessPolicy(t.Context(), bucket, principal, AccessPolicy{
+				Actions: []string{"s3:ListBucket"}, Resources: []string{"arn:aws:s3:::test-bucket"},
+			})
 			if size > maxPolicySize {
 				require.ErrorIs(t, err, ErrPolicyTooLarge)
 				require.Zero(t, writes.Load())

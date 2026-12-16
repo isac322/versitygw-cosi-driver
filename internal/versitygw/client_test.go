@@ -220,7 +220,7 @@ func TestStatementSID(t *testing.T) {
 	require.Equal(t, "cosi", StatementSID("+- /"))
 }
 
-func TestSetAccessStatementPreservesPolicy(t *testing.T) {
+func TestSetAccessPolicyPreservesPolicy(t *testing.T) {
 	t.Parallel()
 
 	const (
@@ -257,7 +257,9 @@ func TestSetAccessStatementPreservesPolicy(t *testing.T) {
 		}
 	})
 
-	require.NoError(t, c.SetAccessStatement(t.Context(), bucket, principal, []string{"s3:PutObject"}, []string{"arn:aws:s3:::test-bucket/*"}))
+	require.NoError(t, c.SetAccessPolicy(t.Context(), bucket, principal, AccessPolicy{
+		Actions: []string{"s3:PutObject"}, Resources: []string{"arn:aws:s3:::test-bucket/*"},
+	}))
 	require.EqualValues(t, 1, putCount.Load())
 	updated := *stored.Load()
 	require.Contains(t, updated, before+"[")
@@ -275,7 +277,7 @@ func TestSetAccessStatementPreservesPolicy(t *testing.T) {
 	require.Equal(t, nullSID, string(policy.Statement[4])) //nolint:testifylint // byte-for-byte preservation is the property under test
 }
 
-func TestSetAccessStatementVerifiesPersistence(t *testing.T) {
+func TestSetAccessPolicyVerifiesPersistence(t *testing.T) {
 	t.Parallel()
 
 	const (
@@ -345,7 +347,9 @@ func TestSetAccessStatementVerifiesPersistence(t *testing.T) {
 				}
 			})
 
-			err := c.SetAccessStatement(t.Context(), bucket, principal, []string{"s3:ListBucket"}, []string{"arn:aws:s3:::test-bucket"})
+			err := c.SetAccessPolicy(t.Context(), bucket, principal, AccessPolicy{
+				Actions: []string{"s3:ListBucket"}, Resources: []string{"arn:aws:s3:::test-bucket"},
+			})
 			switch {
 			case tt.notPersisted:
 				require.ErrorIs(t, err, ErrPolicyNotPersisted)
@@ -404,15 +408,17 @@ func TestAccessStatementRejectsInvalidPolicyOnGrantOnly(t *testing.T) {
 				_, _ = io.WriteString(w, tt.body)
 			})
 
-			require.ErrorIs(t, c.SetAccessStatement(t.Context(), bucket, principal, []string{"s3:ListBucket"}, []string{"arn:aws:s3:::test-bucket"}), ErrInvalidPolicy)
-			require.ErrorIs(t, c.SetAccessStatement(t.Context(), bucket, principal, nil, nil), ErrInvalidPolicy)
-			require.NoError(t, c.RemoveAccessStatement(t.Context(), bucket, principal))
+			require.ErrorIs(t, c.SetAccessPolicy(t.Context(), bucket, principal, AccessPolicy{
+				Actions: []string{"s3:ListBucket"}, Resources: []string{"arn:aws:s3:::test-bucket"},
+			}), ErrInvalidPolicy)
+			require.ErrorIs(t, c.SetAccessPolicy(t.Context(), bucket, principal, AccessPolicy{}), ErrInvalidPolicy)
+			require.NoError(t, c.RemoveAccessPolicy(t.Context(), bucket, principal))
 			require.Zero(t, writes.Load(), "invalid policies must remain unchanged")
 		})
 	}
 }
 
-func TestRemoveAccessStatementDeletesEmptyPolicy(t *testing.T) {
+func TestRemoveAccessPolicyDeletesEmptyPolicy(t *testing.T) {
 	t.Parallel()
 
 	for _, setWithoutActions := range []bool{false, true} {
@@ -433,9 +439,9 @@ func TestRemoveAccessStatementDeletesEmptyPolicy(t *testing.T) {
 			})
 
 			if setWithoutActions {
-				require.NoError(t, c.SetAccessStatement(t.Context(), "test-bucket", "ba-alice", nil, nil))
+				require.NoError(t, c.SetAccessPolicy(t.Context(), "test-bucket", "ba-alice", AccessPolicy{}))
 			} else {
-				require.NoError(t, c.RemoveAccessStatement(t.Context(), "test-bucket", "ba-alice"))
+				require.NoError(t, c.RemoveAccessPolicy(t.Context(), "test-bucket", "ba-alice"))
 			}
 			require.Len(t, methods, 2)
 			require.Equal(t, http.MethodGet, <-methods)
@@ -463,16 +469,18 @@ func TestAccessStatementMissingBucketAndPolicy(t *testing.T) {
 				writeS3Error(w, http.StatusNotFound, code, code)
 			})
 
-			require.NoError(t, c.RemoveAccessStatement(t.Context(), "test-bucket", "ba-alice"))
+			require.NoError(t, c.RemoveAccessPolicy(t.Context(), "test-bucket", "ba-alice"))
 			if code == "NoSuchBucket" {
-				err := c.SetAccessStatement(t.Context(), "test-bucket", "ba-alice", []string{"s3:ListBucket"}, []string{"arn:aws:s3:::test-bucket"})
+				err := c.SetAccessPolicy(t.Context(), "test-bucket", "ba-alice", AccessPolicy{
+					Actions: []string{"s3:ListBucket"}, Resources: []string{"arn:aws:s3:::test-bucket"},
+				})
 				require.ErrorIs(t, err, ErrNoSuchBucket)
 			}
 		})
 	}
 }
 
-func TestSetAccessStatementPolicyTooLarge(t *testing.T) {
+func TestSetAccessPolicyTooLarge(t *testing.T) {
 	t.Parallel()
 
 	const sizeMessage = "Normalized policy document exceeds the maximum allowed size of 20480 bytes"
@@ -498,7 +506,9 @@ func TestSetAccessStatementPolicyTooLarge(t *testing.T) {
 				}
 			})
 
-			err := c.SetAccessStatement(t.Context(), "test-bucket", "ba-alice", []string{"s3:ListBucket"}, []string{"arn:aws:s3:::test-bucket"})
+			err := c.SetAccessPolicy(t.Context(), "test-bucket", "ba-alice", AccessPolicy{
+				Actions: []string{"s3:ListBucket"}, Resources: []string{"arn:aws:s3:::test-bucket"},
+			})
 			if tt.tooLarge {
 				require.ErrorIs(t, err, ErrPolicyTooLarge)
 			} else {

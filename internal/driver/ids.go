@@ -26,7 +26,7 @@ func (s *ProvisionerServer) DriverGenerateBucketId(_ context.Context, req *cosi.
 	if name == "" {
 		return nil, status.Error(codes.InvalidArgument, "name is required")
 	}
-	if err := validateBucketOptions(req.GetProtocols(), req.GetParameters()); err != nil {
+	if _, err := parseBucketOptions(req.GetProtocols(), req.GetParameters()); err != nil {
 		return nil, err
 	}
 	return &cosi.DriverGenerateBucketIdResponse{BucketId: deriveID(name, "bc-", "bch")}, nil
@@ -48,7 +48,7 @@ func (s *ProvisionerServer) DriverGenerateBucketAccessId(_ context.Context, req 
 			return nil, err
 		}
 	}
-	if err := validateParameters(req.GetParameters()); err != nil {
+	if _, err := parseAccessOptions(req.GetParameters()); err != nil {
 		return nil, err
 	}
 	if err := validateAccessBuckets(req.GetBuckets()); err != nil {
