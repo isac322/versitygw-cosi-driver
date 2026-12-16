@@ -393,9 +393,9 @@ func TestRequestValidation(t *testing.T) {
 	// Use a nil-client server for validation tests; validation happens
 	// before any client calls.
 	server := &ProvisionerServer{
-		client:     nil,
+		client:               nil,
 		s3AdvertisedEndpoint: "http://localhost:7070",
-		region:     "us-east-1",
+		region:               "us-east-1",
 	}
 
 	// TC-U-090: CreateBucket with empty name

@@ -312,6 +312,134 @@ func TestRemoveLastBucketPolicyPrincipalDeletesPolicy(t *testing.T) {
 	require.Equal(t, []string{http.MethodDelete}, writes)
 }
 
+func TestFixedPolicySIDConflictLeavesStatementUntouched(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		effect string
+		action string
+		bucket string
+		extra  string
+	}{
+		{name: "condition", effect: "Allow", action: "s3:*", bucket: "test-bucket", extra: `,"Condition":{"Bool":{"aws:SecureTransport":"true"}}`},
+		{name: "action", effect: "Allow", action: "s3:GetObject", bucket: "test-bucket"},
+		{name: "effect", effect: "Deny", action: "s3:*", bucket: "test-bucket"},
+		{name: "resource", effect: "Allow", action: "s3:*", bucket: "other-bucket"},
+		{name: "not_principal", effect: "Allow", action: "s3:*", bucket: "test-bucket", extra: `,"NotPrincipal":{"AWS":"another"}`},
+		{name: "not_action", effect: "Allow", action: "s3:*", bucket: "test-bucket", extra: `,"NotAction":"s3:GetObject"`},
+		{name: "not_resource", effect: "Allow", action: "s3:*", bucket: "test-bucket", extra: `,"NotResource":"arn:aws:s3:::another/*"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			document := fmt.Sprintf(`{"Statement":[{"Sid":"VersityGWCOSIDriver","Effect":%q,"Action":%q,`+
+				`"Resource":["arn:aws:s3:::%s","arn:aws:s3:::%s/*"],"Principal":{"AWS":["target"]}%s}]}`,
+				tc.effect, tc.action, tc.bucket, tc.bucket, tc.extra)
+			client, store := newTestPolicyStore(t, document)
+
+			require.ErrorIs(t, client.PutBucketPolicy(t.Context(), "test-bucket", "target", AccessFull), ErrPolicyStatementConflict)
+			require.NoError(t, client.RemoveBucketPolicyPrincipal(t.Context(), "test-bucket", "target"))
+			policy, writes := store.snapshot()
+			require.Equal(t, document, policy)
+			require.Empty(t, writes)
+		})
+	}
+}
+
+func TestRevokeRemovesSharedAndScopedGrant(t *testing.T) {
+	t.Parallel()
+
+	client, store := newTestPolicyStore(t, "")
+	ctx := t.Context()
+	for _, user := range []string{"target", "keeper"} {
+		require.NoError(t, client.PutBucketPolicy(ctx, "test-bucket", user, AccessFull))
+	}
+	require.NoError(t, client.PutBucketPolicy(ctx, "test-bucket", "target", AccessWriteOnly))
+	require.NoError(t, client.PutBucketPolicy(ctx, "test-bucket", "target", AccessWriteOnly))
+	require.ErrorIs(t, client.PutBucketPolicy(ctx, "test-bucket", "target", AccessReadOnly), ErrPolicyStatementConflict)
+
+	policy, writes := store.snapshot()
+	require.Len(t, writes, 3, "a scoped replay or conflicting grant must not write")
+	require.Contains(t, policy, `"Action":["s3:PutObject","s3:DeleteObject","s3:AbortMultipartUpload","s3:ListMultipartUploadParts","s3:ListBucketMultipartUploads"]`)
+
+	require.NoError(t, client.RemoveBucketPolicyPrincipal(ctx, "test-bucket", "target"))
+	policy, _ = store.snapshot()
+	require.JSONEq(t, `{"Version":"2012-10-17","Statement":[{"Sid":"VersityGWCOSIDriver","Effect":"Allow","Action":"s3:*",`+
+		`"Resource":["arn:aws:s3:::test-bucket","arn:aws:s3:::test-bucket/*"],"Principal":{"AWS":["keeper"]}}]}`, policy)
+}
+
+func TestBucketPolicyCompactedSizeLimit(t *testing.T) {
+	t.Parallel()
+
+	const basePolicy = `{"Id":"","Statement":[]}`
+	client, store := newTestPolicyStore(t, basePolicy)
+	require.NoError(t, client.PutBucketPolicy(t.Context(), "test-bucket", "target", AccessFull))
+	base, _ := store.snapshot()
+
+	for _, extra := range []int{0, 1} {
+		t.Run(strconv.Itoa(extra), func(t *testing.T) {
+			t.Parallel()
+			const limit = 20_480
+			initial := strings.Replace(basePolicy, `""`, `"`+strings.Repeat("x", limit-len(base)+extra)+`"`, 1)
+			// Whitespace in the upstream document does not count against the limit.
+			initial = strings.Replace(initial, `"Statement"`, strings.Repeat(" ", 200)+`"Statement"`, 1)
+			client, store := newTestPolicyStore(t, initial)
+			err := client.PutBucketPolicy(t.Context(), "test-bucket", "target", AccessFull)
+			policy, writes := store.snapshot()
+			if extra == 0 {
+				require.NoError(t, err)
+				require.Len(t, policy, limit)
+				require.Equal(t, []string{http.MethodPut}, writes)
+			} else {
+				require.ErrorIs(t, err, ErrPolicyTooLarge)
+				require.Equal(t, initial, policy)
+				require.Empty(t, writes)
+			}
+		})
+	}
+}
+
+func TestDeleteBucketClassifiesForbidden(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		code string
+		want error
+	}{
+		{code: "AccessDenied", want: ErrPermissionDenied},
+		{code: "", want: ErrPermissionDenied},
+		{code: "InvalidAccessKeyId", want: ErrGatewayAuth},
+		{code: "SignatureDoesNotMatch", want: ErrGatewayAuth},
+		{code: "InvalidToken", want: ErrGatewayAuth},
+		{code: "ExpiredToken", want: ErrGatewayAuth},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			t.Parallel()
+			requests := make(chan string, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case requests <- r.Header.Get("X-Amz-Expected-Bucket-Owner"):
+				default:
+				}
+				w.WriteHeader(http.StatusForbidden)
+				if tc.code != "" {
+					_, _ = fmt.Fprintf(w, `<Error><Code>%s</Code><Message>upstream secret</Message></Error>`, tc.code)
+				}
+			}))
+			t.Cleanup(server.Close)
+
+			client := NewClient(server.URL, server.URL, "admin", "secret")
+			require.ErrorIs(t, client.DeleteBucket(t.Context(), "test-bucket"), tc.want)
+			select {
+			case owner := <-requests:
+				require.Equal(t, "admin", owner)
+			default:
+				t.Fatal("expected a signed DeleteBucket request")
+			}
+		})
+	}
+}
+
 type testPolicyStore struct {
 	mu       sync.Mutex
 	document string
