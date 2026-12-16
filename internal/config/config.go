@@ -20,13 +20,15 @@ var dns1035Label = regexp.MustCompile(`^[a-z]([-a-z0-9]*[a-z0-9])?$`)
 
 // Config holds the driver configuration parsed from flags and environment variables.
 type Config struct {
-	Endpoint       string
-	DriverName     string
-	S3Endpoint     string
-	AdminEndpoint  string
-	AdminAccessKey string
-	AdminSecretKey string
-	Region         string
+	Endpoint             string
+	DriverName           string
+	S3Endpoint           string
+	S3AdvertisedEndpoint string
+	S3AddressingStyle    string
+	AdminEndpoint        string
+	AdminAccessKey       string
+	AdminSecretKey       string
+	Region               string
 }
 
 // ApplyDefaults fills in default values for optional fields.

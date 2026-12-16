@@ -139,8 +139,92 @@ func TestDriverNameMatchesSidecarValidation(t *testing.T) {
 	}
 }
 
-// TestApplyDefaultsPreservesExplicitRegion verifies that an explicitly set region
-// is not overwritten by ApplyDefaults.
+func TestS3EndpointConfiguration(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		management string
+		advertised string
+		style      string
+		region     string
+		wantError  string
+	}{
+		{name: "virtual host with port", advertised: "https://s3.example.com:7443/", style: "virtual"},
+		{name: "path prefix", advertised: "http://127.0.0.1:9000/prefix", style: "path"},
+		{name: "virtual path prefix", advertised: "https://s3.example.com/prefix", style: "virtual", wantError: "no path prefix"},
+		{name: "virtual escaped slash", advertised: "https://s3.example.com/%2F", style: "virtual", wantError: "no path prefix"},
+		{name: "virtual IPv4", advertised: "http://127.0.0.1", style: "virtual", wantError: "DNS hostname"},
+		{name: "virtual IPv6", advertised: "http://[fe80::1%25en0]:9000", style: "virtual", wantError: "DNS hostname"},
+		{name: "unknown style", style: "invalid", wantError: "must be path or virtual"},
+		{name: "wire byte boundary", advertised: "https://s3.test/" + strings.Repeat("é", 56), region: strings.Repeat("é", 64)},
+		{name: "oversize endpoint", advertised: "https://s3.test/" + strings.Repeat("é", 57), wantError: "versitygw-s3-advertised-endpoint must be no more than 128 bytes"},
+		{name: "oversize region", region: strings.Repeat("é", 65), wantError: "region must be no more than 128 bytes"},
+		{name: "oversize management endpoint inherited", management: "https://s3.test/" + strings.Repeat("x", 113), wantError: "versitygw-s3-advertised-endpoint must be no more than 128 bytes"},
+		{name: "long management endpoint with separate advertised endpoint", management: "https://s3.test/" + strings.Repeat("x", 113), advertised: "https://public.s3.test"},
+	}
+	for i := range tests {
+		tt := &tests[i]
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := validConfig()
+			if tt.management != "" {
+				cfg.S3Endpoint = tt.management
+			}
+			cfg.S3AdvertisedEndpoint = tt.advertised
+			cfg.S3AddressingStyle = tt.style
+			cfg.Region = tt.region
+			cfg.ApplyDefaults()
+			if tt.wantError != "" {
+				require.ErrorContains(t, cfg.Validate(), tt.wantError)
+				return
+			}
+			require.NoError(t, cfg.Validate())
+			if tt.advertised == "" {
+				require.Equal(t, cfg.S3Endpoint, cfg.S3AdvertisedEndpoint)
+			}
+			if tt.style == "" {
+				require.Equal(t, "path", cfg.S3AddressingStyle)
+			}
+		})
+	}
+}
+
+func TestHTTPEndpointValidation(t *testing.T) {
+	t.Parallel()
+
+	for name, invalidURL := range map[string]string{
+		"other scheme":   "ftp://s3.example.com",
+		"no host":        "https://:7070",
+		"userinfo":       "https://private-user:private-password@s3.example.com",
+		"malformed auth": "https://private-user:private-password@bad%host",
+		"query":          "https://s3.example.com?token=private-password",
+		"empty query":    "https://s3.example.com?",
+		"fragment":       "https://s3.example.com#private-password",
+		"empty fragment": "https://s3.example.com#",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := validConfig()
+			for name, field := range map[string]*string{
+				"versitygw-s3-endpoint":            &cfg.S3Endpoint,
+				"versitygw-admin-endpoint":         &cfg.AdminEndpoint,
+				"versitygw-s3-advertised-endpoint": &cfg.S3AdvertisedEndpoint,
+			} {
+				original := *field
+				*field = invalidURL
+				err := cfg.Validate()
+				require.ErrorContains(t, err, name)
+				require.NotContains(t, err.Error(), "private-user")
+				require.NotContains(t, err.Error(), "private-password")
+				*field = original
+			}
+		})
+	}
+}
+
 func TestApplyDefaultsPreservesExplicitRegion(t *testing.T) {
 	t.Parallel()
 

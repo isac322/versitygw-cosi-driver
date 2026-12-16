@@ -24,23 +24,25 @@ func TestDeploymentManifests(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name            string
-		tool            string
-		args            []string
-		deletionPolicy  string
-		multiBucket     string
-		disallowedModes map[string]any
-		sidecarArgs     []string
-		driverImage     string
+		name               string
+		tool               string
+		args               []string
+		deletionPolicy     string
+		multiBucket        string
+		disallowedModes    map[string]any
+		sidecarArgs        []string
+		driverImage        string
+		advertisedEndpoint string
+		addressingStyle    string
 	}{
 		{
-			name:           "Helm defaults",
+			name:            "Helm defaults",
 			addressingStyle: "path",
-			tool:           "helm",
-			args:           []string{"template", "driver", helmChart, "--set", "driver.name=" + driverName},
-			deletionPolicy: "Delete",
-			multiBucket:    "MultipleBuckets",
-			driverImage:    "ghcr.io/isac322/versitygw-cosi-driver:0.8.0-rc.1",
+			tool:            "helm",
+			args:            []string{"template", "driver", helmChart, "--set", "driver.name=" + driverName},
+			deletionPolicy:  "Delete",
+			multiBucket:     "MultipleBuckets",
+			driverImage:     "ghcr.io/isac322/versitygw-cosi-driver:0.8.0-rc.1",
 		},
 		{
 			name: "Helm overrides",
@@ -62,7 +64,9 @@ func TestDeploymentManifests(t *testing.T) {
 				"objectMetadata": []any{"ReadWrite"},
 				"bucketMetadata": []any{"ReadOnly"},
 			},
-			sidecarArgs: []string{"--zap-log-level=debug"},
+			sidecarArgs:        []string{"--zap-log-level=debug"},
+			advertisedEndpoint: "https://objects.example.com",
+			addressingStyle:    "virtual",
 		},
 		{
 			name:           "Kustomize defaults",
