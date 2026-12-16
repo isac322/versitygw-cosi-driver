@@ -3,10 +3,12 @@ package testutil
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -35,11 +37,7 @@ type VersityGWInstance struct {
 func StartVersityGW(t *testing.T, posixArgs ...string) *VersityGWInstance {
 	t.Helper()
 
-	versitygwBin, err := exec.LookPath("versitygw")
-	if err != nil {
-		t.Skip("versitygw binary not found in PATH; skipping integration test")
-	}
-
+	versitygwBin := gatewayBinary(t)
 	dataDir := t.TempDir()
 	s3Port := getFreePort(t)
 	adminPort := getFreePort(t)
@@ -58,13 +56,7 @@ func StartVersityGW(t *testing.T, posixArgs ...string) *VersityGWInstance {
 	)
 	args = append(args, posixArgs...)
 	args = append(args, dataDir)
-	cmd := exec.Command(versitygwBin, args...)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("failed to start versitygw: %v", err)
-	}
+	startGatewayProcess(t, versitygwBin, args...)
 
 	inst := &VersityGWInstance{
 		Endpoint:      fmt.Sprintf("http://127.0.0.1:%d", s3Port),
@@ -74,16 +66,62 @@ func StartVersityGW(t *testing.T, posixArgs ...string) *VersityGWInstance {
 		DataDir:       dataDir,
 	}
 
-	t.Cleanup(func() {
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-		}
-	})
-
 	waitForReady(t, inst)
 
 	return inst
+}
+
+// StartStandaloneIAM starts the public IAM Query listener and a separate S3
+// gateway connected through the IAM service's private Unix socket.
+func StartStandaloneIAM(t *testing.T) (gateway *VersityGWInstance, iamEndpoint string) {
+	t.Helper()
+
+	bin := gatewayBinary(t)
+	socket := filepath.Join(t.TempDir(), "i")
+	iamDir := t.TempDir()
+	dataDir := t.TempDir()
+	iamAddr := fmt.Sprintf("127.0.0.1:%d", getFreePort(t))
+	s3Addr := fmt.Sprintf("127.0.0.1:%d", getFreePort(t))
+	const access, secret = "standalone-root", "standalone-root-secret"
+	startGatewayProcess(t, bin, "--access", access, "--secret", secret, "--port", iamAddr,
+		"iam", "--dir", iamDir, "--private-ports", socket)
+	iamEndpoint = "http://" + iamAddr
+	iam := versitygw.NewIAMClient(iamEndpoint, access, secret)
+	require.Eventually(t, func() bool {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		_, err := iam.GetIAMUser(ctx, "readiness-probe")
+		return errors.Is(err, versitygw.ErrIAMNoSuchEntity)
+	}, 10*time.Second, 50*time.Millisecond, "standalone IAM Query API not ready")
+
+	startGatewayProcess(t, bin, "--access", access, "--secret", secret, "--port", s3Addr,
+		"--iam-standalone-endpoint", socket, "--iam-cache-disable", "posix", dataDir)
+	instance := &VersityGWInstance{Endpoint: "http://" + s3Addr, AccessKey: access, SecretKey: secret, DataDir: dataDir}
+	waitForReady(t, instance)
+	return instance, iamEndpoint
+}
+
+func gatewayBinary(t *testing.T) string {
+	t.Helper()
+
+	bin, err := exec.LookPath("versitygw")
+	if err != nil {
+		t.Skip("versitygw binary not found in PATH; skipping integration test")
+	}
+	return bin
+}
+
+func startGatewayProcess(t *testing.T, binary string, args ...string) {
+	t.Helper()
+
+	cmd := exec.Command(binary, args...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	require.NoError(t, cmd.Start(), "failed to start versitygw")
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
 }
 
 // S3Client returns a path-style S3 client signed as the root account.

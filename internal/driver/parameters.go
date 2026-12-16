@@ -3,6 +3,7 @@ package driver
 import (
 	"encoding/json"
 	"io"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -18,6 +19,24 @@ import (
 
 // The allowed tag character set is ASCII: one byte and one UTF-16 code unit per character.
 var tagCharacters = regexp.MustCompile(`^[a-zA-Z0-9 +\-=._:/@]*$`)
+
+const expectedBucketOwnerParameter = "expectedBucketOwner"
+
+func parseBucketImportOptions(protocols []*cosi.ObjectProtocol, parameters map[string]string) (*versitygw.BucketConfiguration, string, error) {
+	owner, present := parameters[expectedBucketOwnerParameter]
+	if present {
+		if err := validateParametersSize(parameters); err != nil {
+			return nil, "", err
+		}
+		if strings.TrimSpace(owner) == "" {
+			return nil, "", status.Error(codes.InvalidArgument, "expectedBucketOwner must not be empty")
+		}
+		parameters = maps.Clone(parameters)
+		delete(parameters, expectedBucketOwnerParameter)
+	}
+	options, err := parseBucketOptions(protocols, parameters)
+	return options, owner, err
+}
 
 func parseBucketOptions(protocols []*cosi.ObjectProtocol, parameters map[string]string) (*versitygw.BucketConfiguration, error) {
 	for _, protocol := range protocols {
@@ -35,6 +54,8 @@ func parseBucketOptions(protocols []*cosi.ObjectProtocol, parameters map[string]
 	config := &versitygw.BucketConfiguration{}
 	for key, value := range parameters {
 		switch {
+		case key == expectedBucketOwnerParameter:
+			return nil, status.Error(codes.InvalidArgument, "expectedBucketOwner is only supported for static bucket import")
 		case key == "versioning":
 			if value != "Enabled" {
 				return nil, status.Error(codes.InvalidArgument, "versioning must be Enabled")

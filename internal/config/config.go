@@ -6,12 +6,20 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 )
 
 // DefaultRegion is the default AWS region used when none is specified.
 const DefaultRegion = "us-east-1"
+
+const (
+	// IdentityModeLegacyAdmin provisions credentials through the Admin API.
+	IdentityModeLegacyAdmin = "legacy-admin"
+	// IdentityModeStandaloneIAM provisions credentials through the IAM Query API.
+	IdentityModeStandaloneIAM = "standalone-iam"
+)
 
 const maxCOSIStringBytes = 128
 
@@ -28,11 +36,25 @@ type Config struct {
 	AdminEndpoint        string
 	AdminAccessKey       string
 	AdminSecretKey       string
+	IdentityMode         string
+	IAMEndpoint          string
+	IAMAccessKey         string
+	IAMSecretKey         string
+	StateNamespace       string
 	Region               string
 }
 
 // ApplyDefaults fills in default values for optional fields.
 func (c *Config) ApplyDefaults() {
+	if c.IdentityMode == "" {
+		c.IdentityMode = IdentityModeLegacyAdmin
+	}
+	if c.IAMAccessKey == "" && c.IAMSecretKey == "" {
+		c.IAMAccessKey, c.IAMSecretKey = c.AdminAccessKey, c.AdminSecretKey
+	}
+	if c.StateNamespace == "" {
+		c.StateNamespace = os.Getenv("POD_NAMESPACE")
+	}
 	if c.Region == "" {
 		c.Region = DefaultRegion
 	}
@@ -90,11 +112,33 @@ func (c *Config) Validate() error {
 	default:
 		return errors.New("versitygw-s3-addressing-style must be path or virtual")
 	}
-	if c.AdminEndpoint == "" {
-		return errors.New("versitygw-admin-endpoint is required")
+	switch c.IdentityMode {
+	case "", IdentityModeLegacyAdmin:
+		if c.AdminEndpoint == "" {
+			return errors.New("versitygw-admin-endpoint is required")
+		}
+	case IdentityModeStandaloneIAM:
+		if c.IAMEndpoint == "" {
+			return errors.New("versitygw-iam-endpoint is required in standalone-iam mode")
+		}
+		if c.StateNamespace == "" {
+			return errors.New("state-namespace or POD_NAMESPACE is required in standalone-iam mode")
+		}
+	default:
+		return errors.New("versitygw-identity-mode must be legacy-admin or standalone-iam")
 	}
-	if _, err := parseHTTPURL("versitygw-admin-endpoint", c.AdminEndpoint); err != nil {
-		return err
+	if c.AdminEndpoint != "" {
+		if _, err := parseHTTPURL("versitygw-admin-endpoint", c.AdminEndpoint); err != nil {
+			return err
+		}
+	}
+	if c.IAMEndpoint != "" {
+		if _, err := parseHTTPURL("versitygw-iam-endpoint", c.IAMEndpoint); err != nil {
+			return err
+		}
+	}
+	if (c.IAMAccessKey == "") != (c.IAMSecretKey == "") {
+		return errors.New("iam-access and iam-secret must be configured together")
 	}
 	if c.AdminAccessKey == "" {
 		return errors.New("admin-access is required")

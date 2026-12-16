@@ -82,6 +82,27 @@ func TestGetBucket(t *testing.T) {
 	require.Equal(t, bucket, aws.ToString(listed.Buckets[0].Name))
 }
 
+func TestGetBucketExpectedOwner(t *testing.T) {
+	t.Parallel()
+
+	srv, gw := newTestServer(t)
+	const bucket = "static-owner-test"
+	owner := gw.CreateBucketAsUserPlus(t, bucket, foreignBucketOwner, foreignBucketOwnerSecret)
+	req := &cosi.DriverGetBucketRequest{BucketId: bucket, Parameters: map[string]string{"expectedBucketOwner": foreignBucketOwner}}
+	found, err := srv.DriverGetBucket(t.Context(), req)
+	require.NoError(t, err)
+	requireBucketInfo(t, found.GetBucketInfo(), gw.Endpoint, bucket)
+
+	require.NoError(t, putDriverTestObject(t, owner, bucket, "sentinel", "preserved"))
+	req.Parameters["expectedBucketOwner"] = gw.AccessKey
+	_, err = srv.DriverGetBucket(t.Context(), req)
+	requireDriverCode(t, err, codes.AlreadyExists)
+
+	_, err = srv.DriverCreateBucket(t.Context(), &cosi.DriverCreateBucketRequest{BucketId: bucket, Parameters: req.Parameters})
+	requireDriverCode(t, err, codes.InvalidArgument)
+	requireDriverTestObject(t, owner, bucket, "sentinel", "preserved")
+}
+
 func TestDeleteBucketOwnerAndEmptiness(t *testing.T) {
 	t.Parallel()
 

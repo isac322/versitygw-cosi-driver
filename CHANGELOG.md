@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Provision access through VersityGW standalone IAM and store issued keys in
+  namespaced Kubernetes Secrets so grant retries return the same credentials.
+- Assert the expected owner of an existing bucket on static import with
+  `Bucket.spec.parameters.expectedBucketOwner`.
 - Configure a separate S3 endpoint and path or virtual-hosted addressing for
   workloads. Management traffic still uses the configured S3 API endpoint
   with path-style addressing.
@@ -21,6 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Reject grant retries that change the recorded buckets, access modes, or
+  parameters when Kubernetes grant state is enabled. Remove new pending grant
+  records when the account belongs to another owner.
+- Reject revocation in a different identity mode instead of reporting success
+  while the original credentials remain active.
+- Keep environment-provided credential values out of command-line help.
 - Revoke validates the S3/KEY scope and processes each distinct bucket once.
   Grant rejects foreign policy statements that share its statement ID, and
   revoke leaves them intact.

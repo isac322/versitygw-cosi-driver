@@ -233,6 +233,10 @@ Key parameters are listed below. See [`values.yaml`](deploy/helm/versitygw-cosi-
 | `versitygw.s3AdvertisedEndpoint` | S3 endpoint written to workload Secrets | `versitygw.s3Endpoint` |
 | `versitygw.s3AddressingStyle` | S3 addressing style advertised to workloads | `path` |
 | `versitygw.adminEndpoint` | VersityGW Admin API endpoint | derived from `serviceName` |
+| `versitygw.identityMode` | Grant identity backend: `legacy-admin` or `standalone-iam` | `legacy-admin` |
+| `versitygw.iamEndpoint` | Public IAM Query endpoint; required in `standalone-iam` mode | `""` |
+| `versitygw.iamCredentials.secretName` | Optional IAM credentials Secret; configure its keys with `accessKeyField` and `secretKeyField` | reuse `versitygw.credentials` |
+| `driver.stateNamespace` | Existing namespace for driver grant Secrets | pod namespace |
 | `versitygw.region` | S3 region | `us-east-1` |
 | `versitygw.credentials.secretName` | Admin credentials Secret name | `versitygw-root-credentials` |
 | `driver.image.repository` | Driver container image | `ghcr.io/isac322/versitygw-cosi-driver` |
@@ -243,7 +247,7 @@ Key parameters are listed below. See [`values.yaml`](deploy/helm/versitygw-cosi-
 | `bucketAccessClass.multiBucketAccess` | Allow one claim (`SingleBucket`) or multiple claims (`MultipleBuckets`) per grant | `MultipleBuckets` |
 | `bucketAccessClass.disallowedBucketAccessModes` | Lists of forbidden access modes by category | `{}` |
 
-`versitygw.s3AdvertisedEndpoint` and `versitygw.s3AddressingStyle` require a driver image newer than `0.8.0-rc.1`.
+The advertised S3 settings, standalone IAM, and protected grant state require a driver image newer than `0.8.0-rc.1`.
 
 Sidecar leader election is off by default. If you add `--leader-elect` to its arguments, grant its ServiceAccount access to Leases in the sidecar's namespace.
 
@@ -259,11 +263,30 @@ Sidecar leader election is off by default. If you add `--leader-elect` to its ar
 | `VERSITYGW_ADMIN_ENDPOINT` | VersityGW Admin API endpoint URL |
 | `VERSITYGW_ADMIN_ACCESS` | Admin access key |
 | `VERSITYGW_ADMIN_SECRET` | Admin secret key |
+| `VERSITYGW_IDENTITY_MODE` | Grant identity backend (default: `legacy-admin`) |
+| `VERSITYGW_IAM_ENDPOINT` | Public IAM Query endpoint; required in `standalone-iam` mode |
+| `VERSITYGW_IAM_ACCESS` / `VERSITYGW_IAM_SECRET` | Optional IAM credentials pair; defaults to the configured Admin credentials |
+| `DRIVER_STATE_NAMESPACE` | Namespace for driver grant Secrets; defaults to `POD_NAMESPACE` |
+| `POD_NAMESPACE` | Pod namespace from the Kubernetes downward API |
 | `VERSITYGW_REGION` | S3 region (default: `us-east-1`) |
 
 Set the advertised endpoint to a name that workloads can resolve. For a Kubernetes Service accessed from other namespaces, use its fully qualified name, for example `http://versitygw.storage.svc.cluster.local:7070`. Adjust the suffix if your cluster uses a different DNS domain.
 
 Virtual-hosted addressing requires an advertised DNS hostname without a path prefix and a gateway that serves `<bucket>.<hostname>`. Configure DNS and, for HTTPS, a certificate that covers those bucket hostnames. The driver's own S3 requests always use path-style addressing at `VERSITYGW_S3_ENDPOINT`. The advertised endpoint and region each have a 128-byte limit.
+
+### Standalone IAM and Grant State
+
+By default, the driver creates access keys through the VersityGW Admin API and grants access through bucket policies. If your S3 gateway uses the VersityGW standalone IAM service (v1.12.0 or later), set `versitygw.identityMode` to `standalone-iam` and `versitygw.iamEndpoint` to the service's public IAM Query endpoint. Do not point the driver at the private listener used by the S3 gateway. The driver creates users under `/versitygw-cosi-driver/` and rejects grants whose combined inline policy exceeds 2,048 bytes.
+
+For Kustomize, patch `VERSITYGW_IDENTITY_MODE` and `VERSITYGW_IAM_ENDPOINT` in the driver container. To use separate IAM credentials, provide the optional `versitygw-iam-credentials` Secret with `rootAccessKeyId` and `rootSecretAccessKey`. If you set `DRIVER_STATE_NAMESPACE` to a different namespace, place the grant-state Role and RoleBinding there and keep the binding's subject in the driver's namespace.
+
+Standalone IAM requires running in Kubernetes with permission to get, create, update, and delete Secrets in the state namespace. The driver stores IAM-issued credentials in its own Secrets so it can return the same key pair after a restart. Restrict access to these Secrets, enable encryption at rest, and keep a single driver replica. Do not delete the state Secrets independently of their grants.
+
+Kubernetes deployments also use grant state in `legacy-admin` mode. In either mode, after an account's intent is recorded, reusing its ID with a different bucket set, access mode, or parameter fails with `AlreadyExists`. Create a new `BucketAccess` to change permissions. The legacy Admin API can still run outside Kubernetes without grant state.
+
+### Verify Static Bucket Ownership
+
+Set `Bucket.spec.parameters.expectedBucketOwner` to the VersityGW owner account ID when importing an existing bucket. The driver sends the assertion in `HeadBucket` and refuses to bind the claim if the gateway denies the owner check. This parameter is not allowed when creating a bucket.
 
 ## Architecture
 
@@ -276,7 +299,7 @@ graph LR
     Sidecar -- gRPC over Unix socket --> Driver[VersityGW COSI driver]
     Sidecar --> Secrets[Access Secrets]
     Driver -- S3 API --> VGW[VersityGW]
-    Driver -- Admin API --> VGW
+    Driver -- Admin API or IAM Query API --> VGW
 ```
 
 The controller binds claims and resolves access requests. The sidecar watches the resulting `Bucket` and `BucketAccess` resources. It calls `DriverGetInfo` to discover the driver name and S3 support.

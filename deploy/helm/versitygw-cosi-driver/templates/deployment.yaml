@@ -42,6 +42,30 @@ spec:
               value: "unix:///var/lib/cosi/cosi.sock"
             - name: DRIVER_NAME
               value: {{ include "versitygw-cosi-driver.driverName" . | quote }}
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: DRIVER_STATE_NAMESPACE
+              value: {{ .Values.driver.stateNamespace | quote }}
+            - name: VERSITYGW_IDENTITY_MODE
+              value: {{ .Values.versitygw.identityMode | quote }}
+            - name: VERSITYGW_IAM_ENDPOINT
+              value: {{ .Values.versitygw.iamEndpoint | quote }}
+            {{- with .Values.versitygw.iamCredentials }}
+            {{- if .secretName }}
+            - name: VERSITYGW_IAM_ACCESS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .secretName | quote }}
+                  key: {{ .accessKeyField | quote }}
+            - name: VERSITYGW_IAM_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .secretName | quote }}
+                  key: {{ .secretKeyField | quote }}
+            {{- end }}
+            {{- end }}
             - name: VERSITYGW_S3_ENDPOINT
               value: {{ include "versitygw-cosi-driver.s3Endpoint" . | quote }}
             - name: VERSITYGW_S3_ADVERTISED_ENDPOINT
