@@ -2,6 +2,8 @@ package driver
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"regexp"
@@ -77,12 +79,27 @@ func utf16Length(value string) int {
 }
 
 type corsRuleParameter struct {
-	AllowedMethods []string `json:"allowedMethods"`
-	AllowedOrigins []string `json:"allowedOrigins"`
-	AllowedHeaders []string `json:"allowedHeaders"`
-	ExposeHeaders  []string `json:"exposeHeaders"`
-	ID             *string  `json:"id"`
-	MaxAgeSeconds  *int32   `json:"maxAgeSeconds"`
+	AllowedMethods []string               `json:"allowedMethods"`
+	AllowedOrigins []string               `json:"allowedOrigins"`
+	AllowedHeaders corsOptional[[]string] `json:"allowedHeaders"`
+	ExposeHeaders  corsOptional[[]string] `json:"exposeHeaders"`
+	ID             corsOptional[*string]  `json:"id"`
+	MaxAgeSeconds  corsOptional[*int32]   `json:"maxAgeSeconds"`
+}
+
+// corsOptional keeps an omitted field unset but rejects an explicit null.
+type corsOptional[T any] struct {
+	value T
+}
+
+func (o *corsOptional[T]) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		return errors.New("optional CORS fields must not be null")
+	}
+	if err := json.Unmarshal(data, &o.value); err != nil {
+		return fmt.Errorf("invalid optional CORS field: %w", err)
+	}
+	return nil
 }
 
 func parseCORSRules(value string) ([]s3types.CORSRule, error) {
@@ -115,19 +132,20 @@ func parseCORSRules(value string) ([]s3types.CORSRule, error) {
 				return nil, status.Errorf(codes.InvalidArgument, "corsRules[%d] has an invalid allowed method", i)
 			}
 		}
-		if (rule.AllowedHeaders != nil && len(rule.AllowedHeaders) == 0) || (rule.ExposeHeaders != nil && len(rule.ExposeHeaders) == 0) {
+		if (rule.AllowedHeaders.value != nil && len(rule.AllowedHeaders.value) == 0) ||
+			(rule.ExposeHeaders.value != nil && len(rule.ExposeHeaders.value) == 0) {
 			return nil, status.Errorf(codes.InvalidArgument, "corsRules[%d] header arrays must not be empty when specified", i)
 		}
-		if rule.MaxAgeSeconds != nil && *rule.MaxAgeSeconds < 0 {
+		if age := rule.MaxAgeSeconds.value; age != nil && *age < 0 {
 			return nil, status.Errorf(codes.InvalidArgument, "corsRules[%d] maxAgeSeconds must be non-negative", i)
 		}
 		rules = append(rules, s3types.CORSRule{
 			AllowedMethods: rule.AllowedMethods,
 			AllowedOrigins: rule.AllowedOrigins,
-			AllowedHeaders: rule.AllowedHeaders,
-			ExposeHeaders:  rule.ExposeHeaders,
-			ID:             rule.ID,
-			MaxAgeSeconds:  rule.MaxAgeSeconds,
+			AllowedHeaders: rule.AllowedHeaders.value,
+			ExposeHeaders:  rule.ExposeHeaders.value,
+			ID:             rule.ID.value,
+			MaxAgeSeconds:  rule.MaxAgeSeconds.value,
 		})
 	}
 	return rules, nil

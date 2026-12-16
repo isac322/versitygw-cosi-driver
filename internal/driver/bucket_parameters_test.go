@@ -85,6 +85,10 @@ func TestParseCORSRules(t *testing.T) {
 		`[{"allowedOrigins":["*"],"allowedMethods":["GET"],"maxAgeSeconds":-1}]`,
 		`[{"allowedOrigins":["*"],"allowedMethods":["GET"],"maxAgeSeconds":2147483648}]`,
 		`[{"allowedOrigins":["*"],"allowedMethods":["GET"],"exposeHeaders":[]}]`,
+		`[{"allowedOrigins":["*"],"allowedMethods":["GET"],"allowedHeaders":null}]`,
+		`[{"allowedOrigins":["*"],"allowedMethods":["GET"],"exposeHeaders":null}]`,
+		`[{"allowedOrigins":["*"],"allowedMethods":["GET"],"id":null}]`,
+		`[{"allowedOrigins":["*"],"allowedMethods":["GET"],"maxAgeSeconds":null}]`,
 		"[" + strings.Repeat(getRule+",", 100) + getRule + "]",
 	} {
 		_, err := parseCORSRules(input)

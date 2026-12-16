@@ -332,6 +332,9 @@ func (c *Client) DeleteBucketPolicy(ctx context.Context, bucket string) error {
 // so the caller can still revoke the user's credentials.
 func (c *Client) RemoveBucketPolicyPrincipal(ctx context.Context, bucket, principal string) error {
 	err := c.removeBucketPolicyPrincipal(ctx, bucket, principal)
+	if errors.Is(err, ErrBucketPolicyNotPersisted) {
+		return err
+	}
 	switch s3ErrorCode(err) {
 	case "NoSuchBucket", "NoSuchBucketPolicy":
 		return nil
@@ -503,18 +506,28 @@ func (p *rawBucketPolicy) removePrincipal(resources []string, principal string) 
 	remaining := p.statements[:0]
 	scopedSID := scopedStatementSID(principal)
 	grant := prefixGrant{bucketARN: resources[0], principal: principal, sid: scopedSID}
+	listSID := scopedSID + prefixListSIDSuffix
+	var scopedCount, listCount int
 	for _, raw := range p.statements {
 		stmt, err := readPolicyStatement(raw)
 		if err != nil {
 			return false, false, err
 		}
 		switch {
-		case grant.ownsEither(&stmt):
-			changed, prefixRemoved = true, true
-			continue
 		case matchesJSONString(stmt.fields["Sid"], scopedSID):
+			scopedCount++
+			if grant.owns(&stmt, false) {
+				changed, prefixRemoved = true, true
+				continue
+			}
 			if stmt.matchesAnyScopedGrant(resources, principal) {
 				changed = true
+				continue
+			}
+		case matchesJSONString(stmt.fields["Sid"], listSID):
+			listCount++
+			if grant.owns(&stmt, true) {
+				changed, prefixRemoved = true, true
 				continue
 			}
 		case stmt.matchesShape(resources, AccessFull, matchesJSONString(stmt.fields["Sid"], driverPolicySID)):
@@ -532,6 +545,9 @@ func (p *rawBucketPolicy) removePrincipal(resources []string, principal string) 
 			}
 		}
 		remaining = append(remaining, raw)
+	}
+	if prefixRemoved && (scopedCount > 1 || listCount > 1) {
+		return false, false, ErrPolicyStatementConflict
 	}
 	p.statements = remaining
 	return changed, prefixRemoved, nil
