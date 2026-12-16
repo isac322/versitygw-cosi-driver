@@ -151,7 +151,7 @@ func TestClientDeleteBucket(t *testing.T) {
 
 	const foreignBucket = "foreign-owned"
 	foreign := gw.CreateBucketAsUserPlus(t, foreignBucket, clientTestForeignOwner, clientTestForeignSecret)
-	require.ErrorIs(t, client.DeleteBucket(t.Context(), foreignBucket), versitygw.ErrBucketOwnerMismatch)
+	require.ErrorIs(t, client.DeleteBucket(t.Context(), foreignBucket), versitygw.ErrPermissionDenied)
 	_, err = foreign.HeadBucket(t.Context(), &s3.HeadBucketInput{Bucket: aws.String(foreignBucket)})
 	require.NoError(t, err)
 }

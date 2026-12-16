@@ -7,6 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/aws/smithy-go"
@@ -14,6 +17,7 @@ import (
 	"github.com/versity/versitygw/auth"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"k8s.io/klog/v2"
 	"k8s.io/klog/v2/ktesting"
 	cosi "sigs.k8s.io/container-object-storage-interface/proto"
@@ -142,6 +146,100 @@ func TestRollbackAccessAccountAfterCancellation(t *testing.T) {
 	}
 }
 
+func TestParametersSizeMatchesProtobuf(t *testing.T) {
+	t.Parallel()
+
+	for _, wantSize := range []int{4095, 4096, 4097} {
+		t.Run(strconv.Itoa(wantSize), func(t *testing.T) {
+			t.Parallel()
+
+			params := map[string]string{"": "", "é": "", strings.Repeat("z", 128): ""}
+			baseline := proto.Size(&cosi.DriverCreateBucketRequest{Parameters: params})
+			// Growing the empty value adds two varint bytes: one for its length
+			// and one for the enclosing entry length.
+			params["é"] = strings.Repeat("x", wantSize-baseline-2)
+			require.Equal(t, wantSize, proto.Size(&cosi.DriverCreateBucketRequest{Parameters: params}))
+			err := validateParametersSize(params)
+			if wantSize <= 4096 {
+				require.NoError(t, err)
+			} else {
+				require.Equal(t, codes.InvalidArgument, status.Code(err))
+				require.ErrorContains(t, validateParameters(params), "4096 bytes")
+			}
+		})
+	}
+}
+
+func TestDeleteAndRevokeParameterSize(t *testing.T) {
+	t.Parallel()
+
+	for _, size := range []int{4096, 4097} {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			t.Parallel()
+
+			const bucket = "test-bucket"
+			// Three tag bytes, five length bytes, and a six-byte key.
+			params := map[string]string{"legacy": strings.Repeat("x", size-14)}
+			deleteReq := &cosi.DriverDeleteBucketRequest{BucketId: bucket, Parameters: params}
+			revokeReq := &cosi.DriverRevokeBucketAccessRequest{
+				AccountId:          "ba-test-account",
+				Protocol:           &cosi.ObjectProtocol{Type: cosi.ObjectProtocol_S3},
+				AuthenticationType: &cosi.AuthenticationType{Type: cosi.AuthenticationType_KEY},
+				Buckets:            []*cosi.DriverRevokeBucketAccessRequest_AccessedBucket{{BucketId: bucket}},
+				Parameters:         params,
+			}
+			require.Equal(t, size, proto.Size(deleteReq)-proto.Size(&cosi.DriverDeleteBucketRequest{BucketId: bucket}))
+
+			var requests atomic.Int32
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				switch {
+				case r.Method == http.MethodDelete && r.URL.Path == "/"+bucket:
+					w.WriteHeader(http.StatusNoContent)
+				case r.Method == http.MethodPatch && r.URL.Path == "/list-users":
+					_, _ = io.WriteString(w, `<ListUserAccountsResult></ListUserAccountsResult>`)
+				case r.Method == http.MethodGet && r.URL.Query().Has("policy"):
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, `<Error><Code>NoSuchBucketPolicy</Code></Error>`)
+				default:
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				}
+			}))
+			t.Cleanup(backend.Close)
+			client := versitygw.NewClient(backend.URL, backend.URL, "test-admin", "test-admin-secret")
+			server := NewProvisionerServer(client, backend.URL, "us-east-1")
+
+			_, deleteErr := server.DriverDeleteBucket(t.Context(), deleteReq)
+			_, revokeErr := server.DriverRevokeBucketAccess(t.Context(), revokeReq)
+			if size > 4096 {
+				require.Equal(t, codes.InvalidArgument, status.Code(deleteErr))
+				require.Equal(t, codes.InvalidArgument, status.Code(revokeErr))
+				require.Zero(t, requests.Load(), "oversize cleanup requests must not reach the gateway")
+				return
+			}
+			require.NoError(t, deleteErr)
+			require.NoError(t, revokeErr)
+			require.EqualValues(t, 3, requests.Load())
+		})
+	}
+}
+
+func TestAdminRPCErrorRedactsAccountData(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		backend error
+		want    codes.Code
+	}{
+		{auth.ErrUserExists, codes.AlreadyExists},
+		{auth.ErrNoSuchUser, codes.NotFound},
+	} {
+		err := adminRPCError(fmt.Errorf("credential body: %w", tt.backend), "manage access account")
+		require.Equal(t, tt.want, status.Code(err))
+		require.NotContains(t, err.Error(), "credential body")
+	}
+}
+
 func TestBackendErrorMapping(t *testing.T) {
 	t.Parallel()
 
@@ -154,11 +252,11 @@ func TestBackendErrorMapping(t *testing.T) {
 		{"missing bucket", versitygw.ErrNoSuchBucket, codes.NotFound},
 		{"non-empty bucket", versitygw.ErrBucketNotEmpty, codes.FailedPrecondition},
 		{"policy not persisted", versitygw.ErrPolicyNotPersisted, codes.FailedPrecondition},
-		{"foreign bucket owner", versitygw.ErrBucketOwnerMismatch, codes.InvalidArgument},
+		{"access denied", versitygw.ErrPermissionDenied, codes.PermissionDenied},
+		{"gateway credentials", versitygw.ErrGatewayAuth, codes.FailedPrecondition},
+		{"foreign policy SID", versitygw.ErrPolicyStatementConflict, codes.AlreadyExists},
 		{"policy too large", versitygw.ErrPolicyTooLarge, codes.ResourceExhausted},
 		{"invalid policy ARN", &smithy.GenericAPIError{Code: "MalformedPolicy", Message: "Action does not apply to any resource(s) in statement"}, codes.Internal},
-		{"existing IAM account", auth.ErrUserExists, codes.AlreadyExists},
-		{"missing IAM account", auth.ErrNoSuchUser, codes.NotFound},
 		{"canceled", context.Canceled, codes.Canceled},
 		{"timed out", context.DeadlineExceeded, codes.DeadlineExceeded},
 	}
@@ -166,8 +264,14 @@ func TestBackendErrorMapping(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			err := bucketRPCError(fmt.Errorf("gateway operation failed: %w", tt.err), "test bucket operation on", "sample")
+			backendErr := fmt.Errorf("private endpoint at https://gateway.invalid: %w", tt.err)
+			logs := new(ktesting.BufferTL)
+			logger := ktesting.NewLogger(logs, ktesting.NewConfig(ktesting.Verbosity(4)))
+			err := bucketRPCError(klog.NewContext(t.Context(), logger), backendErr, "test operation", "sample")
 			require.Equal(t, tt.code, status.Code(err))
+			require.NotContains(t, err.Error(), "https://gateway.invalid")
+			require.Contains(t, logs.String(), "S3 operation failed")
+			require.NotContains(t, logs.String(), "https://gateway.invalid")
 		})
 	}
 }

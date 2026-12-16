@@ -108,7 +108,8 @@ func TestDeleteBucketOwnerAndEmptiness(t *testing.T) {
 	const foreignBucket = "foreign-empty-bucket"
 	gw.CreateBucketAsUserPlus(t, foreignBucket, foreignBucketOwner, foreignBucketOwnerSecret)
 	_, err = srv.DriverDeleteBucket(t.Context(), &cosi.DriverDeleteBucketRequest{BucketId: foreignBucket})
-	requireDriverCode(t, err, codes.InvalidArgument)
+	requireDriverCode(t, err, codes.PermissionDenied)
+	require.ErrorContains(t, err, "delete bucket: permission denied")
 	requireForeignBucketOwner(t, root, foreignBucket)
 }
 

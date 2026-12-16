@@ -19,6 +19,11 @@ import (
 // VersityGW uses MalformedPolicy for both size and validation errors.
 const policySizeLimitMessage = "Normalized policy document exceeds the maximum allowed size of 20480 bytes"
 
+const maxPolicySize = 20480
+
+// ErrPolicyStatementConflict reports that a matching SID belongs to a foreign policy statement.
+var ErrPolicyStatementConflict = errors.New("bucket policy statement with matching SID is not owned by the driver")
+
 type bucketPolicyKey struct {
 	endpoint string
 	bucket   string
@@ -114,7 +119,7 @@ func (c *Client) updateAccessStatement(ctx context.Context, bucket, principal, s
 	policy, err := c.getBucketPolicy(ctx, bucket)
 	var changed bool
 	if err == nil {
-		changed, err = policy.replaceStatement(sid, replacement)
+		changed, err = policy.replaceStatement(sid, principal, replacement)
 		if err != nil {
 			err = fmt.Errorf("read policy statements for bucket %q: %w", bucket, err)
 		}
@@ -131,7 +136,18 @@ func (c *Client) updateAccessStatement(ctx context.Context, bucket, principal, s
 	if len(policy.statements) == 0 {
 		return c.deleteBucketPolicy(ctx, bucket)
 	}
-	if err := c.putBucketPolicy(ctx, bucket, policy.encode()); err != nil {
+	encoded := policy.encode()
+	if !suppressInvalidPolicy {
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, []byte(encoded)); err != nil {
+			return fmt.Errorf("compact policy for bucket %q: %w: %w", bucket, ErrInvalidPolicy, err)
+		}
+		if compact.Len() > maxPolicySize {
+			return fmt.Errorf("put policy for bucket %q: %w", bucket, ErrPolicyTooLarge)
+		}
+	}
+	// Send the original formatting so existing statements are preserved byte-for-byte.
+	if err := c.putBucketPolicy(ctx, bucket, encoded); err != nil {
 		if replacement == nil && errors.Is(err, ErrNoSuchBucket) {
 			return nil
 		}
@@ -174,7 +190,7 @@ func (c *Client) getBucketPolicy(ctx context.Context, bucket string) (policyDocu
 		case "NoSuchBucket":
 			return policyDocument{}, fmt.Errorf("get policy for bucket %q: %w: %w", bucket, ErrNoSuchBucket, err)
 		default:
-			return policyDocument{}, fmt.Errorf("get policy for bucket %q: %w", bucket, err)
+			return policyDocument{}, fmt.Errorf("get policy for bucket %q: %w", bucket, classifyS3Error(err))
 		}
 	}
 	policy, err := decodeBucketPolicy(aws.ToString(resp.Policy))
@@ -199,7 +215,7 @@ func (c *Client) putBucketPolicy(ctx context.Context, bucket, policy string) err
 			}
 		}
 	}
-	return fmt.Errorf("put policy for bucket %q: %w", bucket, err)
+	return fmt.Errorf("put policy for bucket %q: %w", bucket, classifyS3Error(err))
 }
 
 func (c *Client) deleteBucketPolicy(ctx context.Context, bucket string) error {
@@ -209,7 +225,7 @@ func (c *Client) deleteBucketPolicy(ctx context.Context, bucket string) error {
 		case "NoSuchBucket", "NoSuchBucketPolicy":
 			return nil
 		default:
-			return fmt.Errorf("delete policy for bucket %q: %w", bucket, err)
+			return fmt.Errorf("delete policy for bucket %q: %w", bucket, classifyS3Error(err))
 		}
 	}
 	return nil
@@ -241,7 +257,7 @@ func decodeBucketPolicy(body string) (policyDocument, error) {
 	return policy, nil
 }
 
-func (p *policyDocument) replaceStatement(sid string, replacement json.RawMessage) (bool, error) {
+func (p *policyDocument) replaceStatement(sid, principal string, replacement json.RawMessage) (bool, error) {
 	updated := p.statements[:0]
 	found, changed := false, false
 	for _, statement := range p.statements {
@@ -250,6 +266,13 @@ func (p *policyDocument) replaceStatement(sid string, replacement json.RawMessag
 			return false, err
 		}
 		if currentSID != sid {
+			updated = append(updated, statement)
+			continue
+		}
+		if !ownsStatement(statement, principal) {
+			if replacement != nil {
+				return false, ErrPolicyStatementConflict
+			}
 			updated = append(updated, statement)
 			continue
 		}
@@ -267,6 +290,62 @@ func (p *policyDocument) replaceStatement(sid string, replacement json.RawMessag
 	}
 	p.statements = updated
 	return changed, nil
+}
+
+func ownsStatement(statement json.RawMessage, principal string) bool {
+	fields := uniqueObjectFields(statement)
+	// Reject ambiguous aliases as well as exact matches for unsupported fields.
+	for field := range fields {
+		switch strings.ToLower(field) {
+		case "condition", "notprincipal", "notaction", "notresource":
+			return false
+		case "sid", "effect", "principal", "action", "resource":
+			switch field {
+			case "Sid", "Effect", "Principal", "Action", "Resource":
+			default:
+				return false
+			}
+		}
+	}
+
+	var effect string
+	if fields["Action"] == nil || fields["Resource"] == nil ||
+		json.Unmarshal(fields["Effect"], &effect) != nil || effect != "Allow" {
+		return false
+	}
+	principals := uniqueObjectFields(fields["Principal"])
+	if len(principals) != 1 || principals["AWS"] == nil {
+		return false
+	}
+	var single string
+	if json.Unmarshal(principals["AWS"], &single) == nil && single == principal {
+		return true
+	}
+	var list []string
+	return json.Unmarshal(principals["AWS"], &list) == nil && len(list) == 1 && list[0] == principal
+}
+
+// uniqueObjectFields returns nil for non-objects or duplicate keys; neither can prove ownership.
+func uniqueObjectFields(raw json.RawMessage) map[string]json.RawMessage {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	opening, err := decoder.Token()
+	if err != nil || opening != json.Delim('{') {
+		return nil
+	}
+	fields := make(map[string]json.RawMessage)
+	for decoder.More() {
+		token, err := decoder.Token()
+		key, ok := token.(string)
+		if err != nil || !ok || fields[key] != nil {
+			return nil
+		}
+		var value json.RawMessage
+		if decoder.Decode(&value) != nil {
+			return nil
+		}
+		fields[key] = value
+	}
+	return fields
 }
 
 func (p *policyDocument) matchingStatements(sid string) (matched json.RawMessage, count int, err error) {

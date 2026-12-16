@@ -1,0 +1,173 @@
+package versitygw
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestMatchingSIDDoesNotOverrideForeignPolicy(t *testing.T) {
+	t.Parallel()
+
+	const (
+		bucket    = "test-bucket"
+		principal = "ba-alice"
+		owned     = `{"Sid":"cosibaalice","Effect":"Allow","Principal":{"AWS":"ba-alice"},"Action":"s3:ListBucket","Resource":"arn:aws:s3:::test-bucket"}`
+		ownedList = `{"Sid":"cosibaalice","Effect":"Allow","Principal":{"AWS":["ba-alice"]},"Action":["s3:ListBucket"],"Resource":["arn:aws:s3:::test-bucket"]}`
+	)
+	for name, foreign := range map[string]string{
+		"deny":                  strings.Replace(owned, `"Allow"`, `"Deny"`, 1),
+		"different principal":   strings.Replace(owned, `"ba-alice"`, `"ba-bob"`, 1),
+		"another AWS principal": strings.Replace(owned, `"ba-alice"`, `["ba-alice","ba-bob"]`, 1),
+		"service principal":     strings.Replace(owned, `"AWS":"ba-alice"`, `"AWS":"ba-alice","Service":"custom.example"`, 1),
+		"duplicate principal":   strings.Replace(owned, `"AWS":"ba-alice"`, `"AWS":"ba-bob","AWS":"ba-alice"`, 1),
+		"condition":             strings.TrimSuffix(owned, "}") + `, "Condition": null}`,
+		"not-principal":         strings.TrimSuffix(owned, "}") + `, "NotPrincipal": null}`,
+		"not-action":            strings.TrimSuffix(owned, "}") + `, "NotAction": null}`,
+		"not-resource":          strings.TrimSuffix(owned, "}") + `, "notresource": null}`,
+		"missing action":        strings.Replace(owned, `"Action":"s3:ListBucket",`, "", 1),
+		"missing resource":      strings.Replace(owned, `,"Resource":"arn:aws:s3:::test-bucket"`, "", 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			const prefix = `{"Statement":[`
+			policy := prefix + owned + "," + foreign + "," + ownedList + `]}`
+			var stored atomic.Pointer[string]
+			var writes atomic.Int32
+			stored.Store(&policy)
+			client := newTestS3Client(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method {
+				case http.MethodGet:
+					_, _ = io.WriteString(w, *stored.Load())
+				case http.MethodPut:
+					writes.Add(1)
+					body, err := io.ReadAll(r.Body)
+					if err != nil {
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					updated := string(body)
+					stored.Store(&updated)
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				}
+			})
+
+			err := client.SetAccessStatement(t.Context(), bucket, principal, []string{"s3:GetObject"}, []string{"arn:aws:s3:::test-bucket/*"})
+			require.ErrorIs(t, err, ErrPolicyStatementConflict)
+			require.Zero(t, writes.Load(), "grant must not write any part of the conflicting policy")
+
+			require.NoError(t, client.RemoveAccessStatement(t.Context(), bucket, principal))
+			require.Equal(t, prefix+foreign+`]}`, *stored.Load()) //nolint:testifylint // exact preservation of the foreign statement
+			require.EqualValues(t, 1, writes.Load())
+		})
+	}
+}
+
+func TestOversizePolicyWhenRemovingStatement(t *testing.T) {
+	t.Parallel()
+
+	const (
+		owned     = `{"Sid":"cosibaalice","Effect":"Allow","Principal":{"AWS":"ba-alice"},"Action":"s3:ListBucket","Resource":"arn:aws:s3:::test-bucket"}`
+		prefix    = `{"Statement":[`
+		bucket    = "test-bucket"
+		principal = "ba-alice"
+	)
+	foreign := `{"Sid":"foreign","Effect":"Allow","Principal":{"AWS":"ba-other"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::test-bucket/` + strings.Repeat("x", maxPolicySize) + `"}`
+
+	for _, grant := range []bool{false, true} {
+		name := "revoke"
+		if grant {
+			name = "all ANY grant"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			updated := make(chan string, 1)
+			client := newTestS3Client(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method {
+				case http.MethodGet:
+					_, _ = io.WriteString(w, prefix+owned+","+foreign+`]}`)
+				case http.MethodPut:
+					body, err := io.ReadAll(r.Body)
+					if err != nil {
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					updated <- string(body)
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				}
+			})
+
+			if grant {
+				require.ErrorIs(t, client.SetAccessStatement(t.Context(), bucket, principal, nil, nil), ErrPolicyTooLarge)
+				require.Empty(t, updated, "grant must not PUT an oversized policy")
+				return
+			}
+
+			require.NoError(t, client.RemoveAccessStatement(t.Context(), bucket, principal))
+			require.Len(t, updated, 1)
+			require.Equal(t, prefix+foreign+`]}`, <-updated) //nolint:testifylint // exact preservation of the foreign statement
+		})
+	}
+}
+
+func TestPolicySizePreflightUsesCompactBytes(t *testing.T) {
+	t.Parallel()
+
+	const (
+		bucket    = "test-bucket"
+		principal = "ba-alice"
+		statement = `{"Sid":"cosibaalice","Effect":"Allow","Principal":{"AWS":["ba-alice"]},"Action":["s3:ListBucket"],"Resource":["arn:aws:s3:::test-bucket"]}`
+		template  = `{"Padding":"%s","Statement":[%s]}`
+	)
+	for _, size := range []int{20480, 20481} {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			t.Parallel()
+
+			padding := strings.Repeat("x", size-len(fmt.Sprintf(template, "", statement)))
+			policy := strings.Repeat(" ", 512) + fmt.Sprintf(template, padding, "")
+			var stored atomic.Pointer[string]
+			var writes atomic.Int32
+			stored.Store(&policy)
+			client := newTestS3Client(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method {
+				case http.MethodGet:
+					_, _ = io.WriteString(w, *stored.Load())
+				case http.MethodPut:
+					writes.Add(1)
+					body, err := io.ReadAll(r.Body)
+					if err != nil {
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					updated := string(body)
+					stored.Store(&updated)
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				}
+			})
+
+			err := client.SetAccessStatement(t.Context(), bucket, principal, []string{"s3:ListBucket"}, []string{"arn:aws:s3:::test-bucket"})
+			if size > maxPolicySize {
+				require.ErrorIs(t, err, ErrPolicyTooLarge)
+				require.Zero(t, writes.Load())
+				return
+			}
+			require.NoError(t, err)
+			require.EqualValues(t, 1, writes.Load())
+			require.Greater(t, len(*stored.Load()), maxPolicySize, "the original policy's whitespace must be preserved")
+		})
+	}
+}

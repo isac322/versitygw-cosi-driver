@@ -64,7 +64,7 @@ func TestAlpha2_GrantFailsOnNoMetaAfterAnyOnlyBucket(t *testing.T) {
 		accessedBucket(readBucket, cosi.AccessMode_READ_ONLY, cosi.AccessMode_ANY, cosi.AccessMode_ANY),
 	))
 	requireDriverCode(t, err, codes.FailedPrecondition)
-	require.ErrorContains(t, err, readBucket)
+	require.ErrorContains(t, err, "set access statement: gateway did not persist bucket policy")
 
 	_, err = adminClientFor(gw).GetUser(t.Context(), account)
 	require.ErrorIs(t, err, auth.ErrNoSuchUser)

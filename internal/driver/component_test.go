@@ -137,9 +137,10 @@ func TestV1Alpha2RequestValidation(t *testing.T) {
 	azure := &cosi.ObjectProtocol{Type: cosi.ObjectProtocol_AZURE}
 	unknownProtocol := &cosi.ObjectProtocol{Type: cosi.ObjectProtocol_UNKNOWN}
 	serviceAccount := &cosi.AuthenticationType{Type: cosi.AuthenticationType_SERVICE_ACCOUNT}
+	key := &cosi.AuthenticationType{Type: cosi.AuthenticationType_KEY}
 	unknownAuth := &cosi.AuthenticationType{Type: cosi.AuthenticationType_UNKNOWN}
 
-	tests := make([]requestCheck, 0, 62)
+	tests := make([]requestCheck, 0, 66)
 	tests = append(tests,
 		checkRequest("generate bucket with no name", generateBucket, &cosi.DriverGenerateBucketIdRequest{}),
 		checkRequest("generate bucket with parameters", generateBucket, &cosi.DriverGenerateBucketIdRequest{Name: bucket, Parameters: params}),
@@ -160,7 +161,23 @@ func TestV1Alpha2RequestValidation(t *testing.T) {
 		checkRequest("revoke with no account ID", revoke, &cosi.DriverRevokeBucketAccessRequest{}),
 		checkRequest("revoke with an ID outside its namespace", revoke, &cosi.DriverRevokeBucketAccessRequest{AccountId: "backup-user"}),
 		checkRequest("revoke with an empty bucket ID", revoke, &cosi.DriverRevokeBucketAccessRequest{
-			AccountId: "ba-revoke", Buckets: []*cosi.DriverRevokeBucketAccessRequest_AccessedBucket{{}},
+			AccountId: "ba-revoke", Protocol: s3Protocol, AuthenticationType: key,
+			Buckets: []*cosi.DriverRevokeBucketAccessRequest_AccessedBucket{{BucketId: bucket}, {}},
+		}),
+		checkRequest("revoke with missing protocol", revoke, &cosi.DriverRevokeBucketAccessRequest{
+			AccountId: "ba-revoke", AuthenticationType: key,
+			Buckets: []*cosi.DriverRevokeBucketAccessRequest_AccessedBucket{{BucketId: bucket}},
+		}),
+		checkRequest("revoke with non-S3 protocol", revoke, &cosi.DriverRevokeBucketAccessRequest{
+			AccountId: "ba-revoke", Protocol: azure, AuthenticationType: key,
+			Buckets: []*cosi.DriverRevokeBucketAccessRequest_AccessedBucket{{BucketId: bucket}},
+		}),
+		checkRequest("revoke with service account", revoke, &cosi.DriverRevokeBucketAccessRequest{
+			AccountId: "ba-revoke", Protocol: s3Protocol, AuthenticationType: serviceAccount,
+			Buckets: []*cosi.DriverRevokeBucketAccessRequest_AccessedBucket{{BucketId: bucket}},
+		}),
+		checkRequest("revoke with no buckets", revoke, &cosi.DriverRevokeBucketAccessRequest{
+			AccountId: "ba-revoke", Protocol: s3Protocol, AuthenticationType: key,
 		}),
 	)
 	for _, tc := range []struct {
@@ -243,6 +260,91 @@ func TestBucketInfoUsesConfiguredRegion(t *testing.T) {
 	}
 }
 
+func TestVirtualAddressingUsesSeparateManagementEndpoint(t *testing.T) {
+	t.Parallel()
+
+	const advertised, bucket = "https://bucket-api.example.com", "test-bucket"
+	var stored atomic.Pointer[string]
+	backend := newAccessBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/"+bucket {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		serveStoredPolicy(w, r, &stored)
+	}, nil)
+	client := versitygw.NewClient(backend.endpoint, backend.endpoint, "admin", "admin-secret")
+	server := driver.NewProvisionerServerWithAddressing(client, advertised, "", cosi.S3AddressingStyle_VIRTUAL)
+
+	granted, err := server.DriverGrantBucketAccess(t.Context(), componentGrantRequest(bucket))
+	require.NoError(t, err, "policy writes must use the management endpoint with the bucket in the path")
+	fetched, err := server.DriverGetBucket(t.Context(), &cosi.DriverGetBucketRequest{BucketId: bucket})
+	require.NoError(t, err)
+	for _, info := range []*cosi.BucketInfo{granted.GetBuckets()[0].GetBucketInfo(), fetched.GetBucketInfo()} {
+		require.Equal(t, advertised, info.GetS3().GetEndpoint())
+		require.Equal(t, cosi.S3AddressingStyle_VIRTUAL, info.GetS3().GetAddressingStyle().GetStyle())
+	}
+}
+
+func TestRevokeDeduplicatesBucketsInFirstSeenOrder(t *testing.T) {
+	t.Parallel()
+
+	const first, second = "first-bucket", "second-bucket"
+	policyReads := make(chan string, 4)
+	backend := newAccessBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		policyReads <- strings.TrimPrefix(r.URL.Path, "/")
+		writeMissingPolicy(w)
+	}, nil)
+	grant := componentGrantRequest(first, second)
+	backend.account.Store(&auth.Account{Access: grant.GetAccountId(), Role: auth.RoleUser})
+
+	_, err := componentServer(backend.endpoint).DriverRevokeBucketAccess(t.Context(),
+		componentRevokeRequest(grant, first, first, second, first),
+	)
+	require.NoError(t, err)
+	require.Nil(t, backend.account.Load())
+	require.Len(t, policyReads, 2)
+	require.Equal(t, first, <-policyReads)
+	require.Equal(t, second, <-policyReads)
+}
+
+func TestGrantRollbackBeforePolicyWrite(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name, policy string
+		code         codes.Code
+	}{
+		{
+			name: "foreign SID", code: codes.AlreadyExists,
+			policy: `{"Statement":[{"Sid":"cosibatestaccount","Effect":"Allow","Principal":{"AWS":"ba-other"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::test-bucket/*"}]}`,
+		},
+		{
+			name: "oversize policy", code: codes.ResourceExhausted,
+			policy: `{"Statement":[{"Sid":"foreign","Effect":"Allow","Principal":{"AWS":"ba-other"},"Action":"s3:GetObject","Resource":"arn:aws:s3:::test-bucket/` + strings.Repeat("x", 20480) + `"}]}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			backend := newAccessBackend(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet {
+					w.WriteHeader(http.StatusMethodNotAllowed)
+					return
+				}
+				_, _ = io.WriteString(w, tc.policy)
+			}, nil)
+			_, err := componentServer(backend.endpoint).DriverGrantBucketAccess(t.Context(), componentGrantRequest("test-bucket"))
+			require.Equal(t, tc.code, status.Code(err))
+			require.Nil(t, backend.account.Load(), "grant must roll back the newly created account")
+			require.EqualValues(t, 2, backend.writes.Load(), "grant must only create and roll back the account")
+		})
+	}
+}
+
 func TestGrantDoesNotLogSecret(t *testing.T) {
 	t.Parallel()
 
@@ -302,10 +404,7 @@ func TestGrantAndRevokeInvalidPolicy(t *testing.T) {
 			require.EqualValues(t, 2, backend.writes.Load(), "grant must only create and roll back the account")
 
 			backend.account.Store(&auth.Account{Access: req.GetAccountId(), Role: auth.RoleUser})
-			_, err = server.DriverRevokeBucketAccess(t.Context(), &cosi.DriverRevokeBucketAccessRequest{
-				AccountId: req.GetAccountId(),
-				Buckets:   []*cosi.DriverRevokeBucketAccessRequest_AccessedBucket{{BucketId: bucket}},
-			})
+			_, err = server.DriverRevokeBucketAccess(t.Context(), componentRevokeRequest(req, bucket))
 			require.NoError(t, err)
 			require.Nil(t, backend.account.Load(), "revoke must delete the account despite the invalid policy")
 			require.EqualValues(t, 3, backend.writes.Load(), "revoke must leave the invalid policy untouched")
@@ -430,10 +529,7 @@ func TestGrantRollbackSerializesSameAccountOperations(t *testing.T) {
 			followUp := make(chan result, 1)
 			go func() {
 				if operation == "revoke" {
-					_, err := server.DriverRevokeBucketAccess(ctx, &cosi.DriverRevokeBucketAccessRequest{
-						AccountId: req.GetAccountId(),
-						Buckets:   []*cosi.DriverRevokeBucketAccessRequest_AccessedBucket{{BucketId: followUpBucket}},
-					})
+					_, err := server.DriverRevokeBucketAccess(ctx, componentRevokeRequest(req, followUpBucket))
 					followUp <- result{err: err}
 					return
 				}
@@ -545,6 +641,19 @@ func serveStoredPolicy(w http.ResponseWriter, r *http.Request, stored *atomic.Po
 func writeMissingPolicy(w http.ResponseWriter) {
 	w.WriteHeader(http.StatusNotFound)
 	_, _ = io.WriteString(w, `<Error><Code>NoSuchBucketPolicy</Code><Message>No policy exists</Message></Error>`)
+}
+
+func componentRevokeRequest(grant *cosi.DriverGrantBucketAccessRequest, ids ...string) *cosi.DriverRevokeBucketAccessRequest {
+	buckets := make([]*cosi.DriverRevokeBucketAccessRequest_AccessedBucket, 0, len(ids))
+	for _, id := range ids {
+		buckets = append(buckets, &cosi.DriverRevokeBucketAccessRequest_AccessedBucket{BucketId: id})
+	}
+	return &cosi.DriverRevokeBucketAccessRequest{
+		AccountId:          grant.GetAccountId(),
+		Protocol:           grant.GetProtocol(),
+		AuthenticationType: grant.GetAuthenticationType(),
+		Buckets:            buckets,
+	}
 }
 
 func componentGrantRequest(ids ...string) *cosi.DriverGrantBucketAccessRequest {

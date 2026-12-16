@@ -33,9 +33,9 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
-          args:
-            - "--endpoint=/var/lib/cosi/cosi.sock"
           env:
+            - name: COSI_ENDPOINT
+              value: "unix:///var/lib/cosi/cosi.sock"
             - name: DRIVER_NAME
               value: "versitygw.cosi.dev"
             - name: VERSITYGW_S3_ENDPOINT
@@ -66,6 +66,9 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+          env:
+            - name: COSI_ENDPOINT
+              value: "unix:///var/lib/cosi/cosi.sock"
           volumeMounts:
             - name: socket-dir
               mountPath: /var/lib/cosi

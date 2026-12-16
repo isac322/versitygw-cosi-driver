@@ -7,7 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Configure a separate S3 endpoint and path or virtual-hosted addressing for
+  workloads. Management traffic still uses the configured S3 API endpoint
+  with path-style addressing.
+- Document how to rotate credentials with a replacement `BucketAccess`.
+
 ### Fixed
+
+- Revoke validates the S3/KEY scope and processes each distinct bucket once.
+  Grant rejects foreign policy statements that share its statement ID, and
+  revoke leaves them intact.
+- S3 credential errors return `FailedPrecondition` and access denials return
+  `PermissionDenied`, including bucket deletion owner checks. RPC errors no
+  longer include raw gateway responses.
+- Endpoint URLs reject userinfo, queries, and fragments. The advertised S3
+  endpoint and region must each fit in 128 bytes, and encoded COSI parameters
+  must fit in 4096 bytes.
+- Grant rejects policies over 20,480 bytes after JSON compaction before writing.
+- Socket startup preserves live listeners, regular files, and symlinks. The
+  deployment gives both containers the same `COSI_ENDPOINT`, and the driver
+  stops gRPC forcibly if it cannot drain requests within 15 seconds.
 
 - `DriverGrantBucketAccess` now reads back each changed bucket policy after
   `PutBucketPolicy` and fails with `FailedPrecondition` when the gateway did not
