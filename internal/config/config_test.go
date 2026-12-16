@@ -7,6 +7,37 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestStandaloneIAMConfiguration(t *testing.T) {
+	t.Parallel()
+
+	cfg := validConfig()
+	cfg.IdentityMode = IdentityModeStandaloneIAM
+	cfg.AdminEndpoint = ""
+	cfg.IAMEndpoint = "https://iam.example.test/query"
+	cfg.StateNamespace = "grant-state"
+	cfg.ApplyDefaults()
+	require.Equal(t, cfg.AdminAccessKey, cfg.IAMAccessKey)
+	require.Condition(t, func() bool {
+		return cfg.AdminSecretKey == cfg.IAMSecretKey
+	}, "IAM secret did not inherit the configured S3 credential")
+	require.NoError(t, cfg.Validate())
+
+	for _, invalid := range []string{"", "ftp://iam.example.test", "http://iam.example.test?", "http://iam.example.test/#", "http://user:password@iam.example.test"} {
+		broken := cfg
+		broken.IAMEndpoint = invalid
+		require.ErrorContains(t, broken.Validate(), "versitygw-iam-endpoint")
+	}
+	broken := cfg
+	broken.StateNamespace = ""
+	require.ErrorContains(t, broken.Validate(), "state-namespace")
+	broken = cfg
+	broken.IAMSecretKey = ""
+	require.ErrorContains(t, broken.Validate(), "iam-access and iam-secret")
+	broken = cfg
+	broken.IdentityMode = "unknown"
+	require.ErrorContains(t, broken.Validate(), "versitygw-identity-mode")
+}
+
 // validConfig returns a Config with all required fields set to valid values.
 func validConfig() Config {
 	return Config{

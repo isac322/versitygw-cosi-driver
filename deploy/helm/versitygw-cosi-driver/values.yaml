@@ -5,6 +5,8 @@ driver:
   # COSI driver name (required). Must be unique per driver instance.
   # Example: "versitygw.cosi.dev", "versitygw-hdd.cosi.dev"
   name: ""
+  # Existing namespace for grant state Secrets. Defaults to the release namespace.
+  stateNamespace: ""
   image:
     repository: ghcr.io/isac322/versitygw-cosi-driver
     tag: ""  # defaults to .Chart.AppVersion
@@ -68,6 +70,15 @@ versitygw:
   adminPort: 7071
   # S3 region.
   region: "us-east-1"
+  # Grant identity backend: legacy-admin or standalone-iam.
+  identityMode: "legacy-admin"
+  # Required in standalone-iam mode.
+  iamEndpoint: ""
+  # Leave secretName empty to reuse versitygw.credentials for the IAM API.
+  iamCredentials:
+    secretName: ""
+    accessKeyField: "rootAccessKeyId"
+    secretKeyField: "rootSecretAccessKey"
   # Credentials secret. Key names match the official versitygw Helm chart.
   credentials:
     secretName: "versitygw-root-credentials"

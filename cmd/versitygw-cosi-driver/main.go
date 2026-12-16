@@ -3,7 +3,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
+	"fmt"
 	"net"
 	"os"
 	"os/signal"
@@ -12,11 +14,14 @@ import (
 
 	_ "github.com/KimMachineGun/automemlimit"
 	"google.golang.org/grpc"
+	coreclient "k8s.io/client-go/kubernetes/typed/core/v1"
+	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
 	cosi "sigs.k8s.io/container-object-storage-interface/proto"
 
 	"github.com/isac322/versitygw-cosi-driver/internal/config"
 	"github.com/isac322/versitygw-cosi-driver/internal/driver"
+	"github.com/isac322/versitygw-cosi-driver/internal/state"
 	"github.com/isac322/versitygw-cosi-driver/internal/version"
 	"github.com/isac322/versitygw-cosi-driver/internal/versitygw"
 )
@@ -32,6 +37,11 @@ func main() {
 	flag.StringVar(&cfg.AdminEndpoint, "versitygw-admin-endpoint", envOrDefault("VERSITYGW_ADMIN_ENDPOINT", "http://localhost:7071"), "versitygw Admin API endpoint URL")
 	flag.StringVar(&cfg.AdminAccessKey, "admin-access", envOrDefault("VERSITYGW_ADMIN_ACCESS", ""), "versitygw admin access key")
 	flag.StringVar(&cfg.AdminSecretKey, "admin-secret", envOrDefault("VERSITYGW_ADMIN_SECRET", ""), "versitygw admin secret key")
+	flag.StringVar(&cfg.IdentityMode, "versitygw-identity-mode", os.Getenv("VERSITYGW_IDENTITY_MODE"), "Grant identity mode: legacy-admin or standalone-iam")
+	flag.StringVar(&cfg.IAMEndpoint, "versitygw-iam-endpoint", os.Getenv("VERSITYGW_IAM_ENDPOINT"), "VersityGW standalone IAM API endpoint URL")
+	flag.StringVar(&cfg.IAMAccessKey, "iam-access", os.Getenv("VERSITYGW_IAM_ACCESS"), "IAM API access key (defaults to admin-access)")
+	flag.StringVar(&cfg.IAMSecretKey, "iam-secret", os.Getenv("VERSITYGW_IAM_SECRET"), "IAM API secret key (defaults to admin-secret)")
+	flag.StringVar(&cfg.StateNamespace, "state-namespace", os.Getenv("DRIVER_STATE_NAMESPACE"), "Namespace for grant state Secrets (defaults to POD_NAMESPACE)")
 	flag.StringVar(&cfg.Region, "region", envOrDefault("VERSITYGW_REGION", ""), "S3 region")
 
 	klog.InitFlags(nil)
@@ -43,6 +53,14 @@ func main() {
 	}
 
 	client := versitygw.NewClientWithRegion(cfg.S3Endpoint, cfg.AdminEndpoint, cfg.AdminAccessKey, cfg.AdminSecretKey, cfg.Region)
+	store, err := newGrantStore(cfg.StateNamespace, cfg.IdentityMode == config.IdentityModeStandaloneIAM)
+	if err != nil {
+		klog.Fatalf("Failed to configure grant state: %v", err)
+	}
+	var iam *versitygw.IAMClient
+	if cfg.IdentityMode == config.IdentityModeStandaloneIAM {
+		iam = versitygw.NewIAMClient(cfg.IAMEndpoint, cfg.IAMAccessKey, cfg.IAMSecretKey)
+	}
 
 	socketPath, err := config.PrepareUnixSocket(cfg.Endpoint)
 	if err != nil {
@@ -60,7 +78,7 @@ func main() {
 	if cfg.S3AddressingStyle == "virtual" {
 		style = cosi.S3AddressingStyle_VIRTUAL
 	}
-	cosi.RegisterProvisionerServer(server, driver.NewProvisionerServerWithAddressing(client, cfg.S3AdvertisedEndpoint, cfg.Region, style))
+	cosi.RegisterProvisionerServer(server, driver.NewProvisionerServerWithIdentity(client, cfg.S3AdvertisedEndpoint, cfg.Region, style, iam, store))
 
 	signalCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignals()
@@ -73,10 +91,28 @@ func main() {
 	v := version.Get()
 	klog.InfoS("Starting versitygw COSI driver",
 		"version", v.Version, "go", v.GoVersion, "commit", v.Commit, "commitTime", v.CommitTime, "modified", v.Modified,
-		"socket", socketPath, "s3Endpoint", cfg.S3Endpoint, "adminEndpoint", cfg.AdminEndpoint)
+		"socket", socketPath, "s3Endpoint", cfg.S3Endpoint, "identityMode", cfg.IdentityMode, "grantStateEnabled", store != nil)
 	if err := server.Serve(listener); err != nil {
 		klog.Fatalf("Failed to serve: %v", err)
 	}
+}
+
+func newGrantStore(namespace string, required bool) (state.Store, error) {
+	if namespace == "" && !required {
+		return nil, nil
+	}
+	inCluster, err := rest.InClusterConfig()
+	if errors.Is(err, rest.ErrNotInCluster) && !required {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load in-cluster Kubernetes configuration: %w", err)
+	}
+	client, err := coreclient.NewForConfig(inCluster)
+	if err != nil {
+		return nil, fmt.Errorf("create Kubernetes Secret client: %w", err)
+	}
+	return state.NewKubeSecretStore(client.Secrets(namespace)), nil
 }
 
 func stopGRPCServer(server *grpc.Server, timeout time.Duration) {

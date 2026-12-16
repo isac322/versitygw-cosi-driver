@@ -105,6 +105,105 @@ func TestDeploymentManifests(t *testing.T) {
 	}
 }
 
+func TestGrantStateManifests(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name, tool, namespace, mode, endpoint, credentials string
+		args                                               []string
+		optional                                           bool
+	}{
+		{
+			name: "Helm defaults", tool: "helm", mode: "legacy-admin",
+			args: []string{"template", "driver", helmChart, "--namespace", "driver-ns", "--set", "driver.name=" + driverName},
+		},
+		{
+			name: "Helm standalone", tool: "helm", namespace: "grant-ns", mode: "standalone-iam",
+			endpoint: "http://iam:7076", credentials: "separate-iam",
+			args: []string{
+				"template", "driver", helmChart, "--namespace", "driver-ns", "--set", "driver.name=" + driverName,
+				"--set", "driver.stateNamespace=grant-ns", "--set", "versitygw.identityMode=standalone-iam",
+				"--set", "versitygw.iamEndpoint=http://iam:7076", "--set", "versitygw.iamCredentials.secretName=separate-iam",
+			},
+		},
+		{
+			name: "Kustomize defaults", tool: "kubectl", mode: "legacy-admin", credentials: "versitygw-iam-credentials", optional: true,
+			args: []string{"kustomize", "../../deploy/kustomize/default"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			manifests := renderManifests(t, tt.tool, tt.args...)
+			env := driverManifestEnv(t, manifests["Deployment"])
+			require.Equal(t, map[string]any{"fieldRef": map[string]any{"fieldPath": "metadata.namespace"}}, env["POD_NAMESPACE"]["valueFrom"])
+			require.Equal(t, tt.mode, env["VERSITYGW_IDENTITY_MODE"]["value"])
+			require.Equal(t, tt.endpoint, env["VERSITYGW_IAM_ENDPOINT"]["value"])
+			require.Equal(t, tt.namespace, env["DRIVER_STATE_NAMESPACE"]["value"])
+			for name, key := range map[string]string{"VERSITYGW_IAM_ACCESS": "rootAccessKeyId", "VERSITYGW_IAM_SECRET": "rootSecretAccessKey"} {
+				if tt.credentials == "" {
+					require.NotContains(t, env, name)
+					continue
+				}
+				ref := map[string]any{"name": tt.credentials, "key": key}
+				if tt.optional {
+					ref["optional"] = true
+				}
+				require.Equal(t, map[string]any{"secretKeyRef": ref}, env[name]["valueFrom"])
+			}
+
+			role, binding := manifests["Role"], manifests["RoleBinding"]
+			require.NotNil(t, role)
+			require.NotNil(t, binding)
+			require.Equal(t, []map[string][]string{{
+				"apiGroups": {""}, "resources": {"secrets"}, "verbs": {"get", "create", "update", "delete"},
+			}}, role.Rules)
+			if tt.tool == "helm" {
+				namespace := tt.namespace
+				if namespace == "" {
+					namespace = "driver-ns"
+				}
+				for _, resource := range []string{"Role", "RoleBinding"} {
+					metadata, ok := manifests[resource].Other["metadata"].(map[string]any)
+					require.True(t, ok, "%s is missing metadata", resource)
+					require.Equal(t, namespace, metadata["namespace"])
+				}
+				require.Equal(t, []any{map[string]any{"kind": "ServiceAccount", "name": "driver-versitygw-cosi-driver", "namespace": "driver-ns"}}, binding.Other["subjects"])
+			}
+		})
+	}
+}
+
+func driverManifestEnv(t *testing.T, deployment *manifest) map[string]map[string]any {
+	t.Helper()
+
+	var spec struct {
+		Template struct {
+			Spec struct {
+				Containers []struct {
+					Name string
+					Env  []map[string]any
+				}
+			}
+		}
+	}
+	require.NotNil(t, deployment)
+	require.NoError(t, deployment.Spec.Decode(&spec))
+	for _, container := range spec.Template.Spec.Containers {
+		if container.Name == "driver" {
+			env := make(map[string]map[string]any, len(container.Env))
+			for _, entry := range container.Env {
+				name, ok := entry["name"].(string)
+				require.True(t, ok)
+				env[name] = entry
+			}
+			return env
+		}
+	}
+	t.Fatal("driver container missing")
+	return nil
+}
+
 func TestHelmRejectsInvalidAccessClasses(t *testing.T) {
 	t.Parallel()
 
@@ -172,8 +271,17 @@ func renderManifests(t *testing.T, tool string, args ...string) map[string]*mani
 
 		require.NoError(t, err)
 
+		if doc.Kind == "Role" || doc.Kind == "RoleBinding" {
+			metadata, ok := doc.Other["metadata"].(map[string]any)
+			require.True(t, ok, "%s is missing metadata", doc.Kind)
+			name, ok := metadata["name"].(string)
+			require.True(t, ok, "%s is missing a name", doc.Kind)
+			if !strings.HasSuffix(name, "-grant-state") {
+				continue // Ignore Helm test hook RBAC.
+			}
+		}
 		switch doc.Kind {
-		case "BucketClass", "BucketAccessClass", "Deployment", "ClusterRole":
+		case "BucketClass", "BucketAccessClass", "Deployment", "ClusterRole", "Role", "RoleBinding":
 			require.NotContains(t, manifests, doc.Kind, "duplicate rendered resource kind")
 			manifests[doc.Kind] = doc
 		}

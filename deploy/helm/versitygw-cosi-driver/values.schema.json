@@ -29,6 +29,11 @@
           "minLength": 1,
           "description": "COSI driver name. Must be unique per driver instance."
         },
+        "stateNamespace": {
+          "type": "string",
+          "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$",
+          "maxLength": 63
+        },
         "image": {
           "type": "object",
           "properties": {
@@ -93,7 +98,29 @@
     "versitygw": {
       "type": "object",
       "required": ["credentials"],
+      "if": {
+        "required": ["identityMode"],
+        "properties": { "identityMode": { "const": "standalone-iam" } }
+      },
+      "then": {
+        "required": ["iamEndpoint"],
+        "properties": { "iamEndpoint": { "minLength": 1 } }
+      },
       "properties": {
+        "identityMode": {
+          "enum": ["legacy-admin", "standalone-iam"]
+        },
+        "iamEndpoint": {
+          "type": "string"
+        },
+        "iamCredentials": {
+          "type": "object",
+          "properties": {
+            "secretName": { "type": "string" },
+            "accessKeyField": { "type": "string", "minLength": 1 },
+            "secretKeyField": { "type": "string", "minLength": 1 }
+          }
+        },
         "serviceName": {
           "type": "string"
         },

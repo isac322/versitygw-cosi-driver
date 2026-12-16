@@ -17,6 +17,7 @@ import (
 	cosi "sigs.k8s.io/container-object-storage-interface/proto"
 
 	"github.com/isac322/versitygw-cosi-driver/internal/config"
+	"github.com/isac322/versitygw-cosi-driver/internal/state"
 	"github.com/isac322/versitygw-cosi-driver/internal/versitygw"
 )
 
@@ -30,6 +31,8 @@ type ProvisionerServer struct {
 	cosi.UnimplementedProvisionerServer
 
 	client             *versitygw.Client
+	iam                *versitygw.IAMClient
+	store              state.Store
 	advertisedEndpoint string
 	region             string
 	addressingStyle    cosi.S3AddressingStyle_Style
@@ -45,10 +48,16 @@ func NewProvisionerServer(client *versitygw.Client, s3Endpoint, region string) *
 
 // NewProvisionerServerWithAddressing configures the S3 connection details advertised to workloads.
 func NewProvisionerServerWithAddressing(client *versitygw.Client, advertisedEndpoint, region string, style cosi.S3AddressingStyle_Style) *ProvisionerServer {
+	return NewProvisionerServerWithIdentity(client, advertisedEndpoint, region, style, nil, nil)
+}
+
+// NewProvisionerServerWithIdentity selects standalone IAM when iam is non-nil.
+// Standalone IAM requires a grant store; legacy Admin API can operate without one.
+func NewProvisionerServerWithIdentity(client *versitygw.Client, advertisedEndpoint, region string, style cosi.S3AddressingStyle_Style, iam *versitygw.IAMClient, store state.Store) *ProvisionerServer {
 	if region == "" {
 		region = config.DefaultRegion
 	}
-	return &ProvisionerServer{client: client, advertisedEndpoint: advertisedEndpoint, region: region, addressingStyle: style}
+	return &ProvisionerServer{client: client, advertisedEndpoint: advertisedEndpoint, region: region, addressingStyle: style, iam: iam, store: store}
 }
 
 // Hold the account lock before acquiring any bucket policy locks.
@@ -105,11 +114,14 @@ func (s *ProvisionerServer) DriverGetBucket(ctx context.Context, req *cosi.Drive
 	if err := validateBucketName(bucket); err != nil {
 		return nil, err
 	}
-	bucketCfg, err := parseBucketOptions(req.GetProtocols(), req.GetParameters())
+	bucketCfg, owner, err := parseBucketImportOptions(req.GetProtocols(), req.GetParameters())
 	if err != nil {
 		return nil, err
 	}
-	if err := s.client.HeadBucket(ctx, bucket); err != nil {
+	if err := s.client.HeadBucketWithOwner(ctx, bucket, owner); err != nil {
+		if owner != "" && errors.Is(err, versitygw.ErrPermissionDenied) {
+			return nil, status.Error(codes.AlreadyExists, "could not verify the existing bucket's expected owner")
+		}
 		return nil, bucketRPCError(ctx, err, "get bucket", bucket)
 	}
 	if err := s.client.CheckBucketConfiguration(ctx, bucket, bucketCfg); err != nil {
@@ -163,6 +175,21 @@ func (s *ProvisionerServer) DriverGrantBucketAccess(ctx context.Context, req *co
 	}
 	klog.FromContext(ctx).V(4).Info("DriverGrantBucketAccess", "buckets", len(buckets))
 
+	lock := s.lockAccount(accountID)
+	defer s.unlockAccount(accountID, lock)
+
+	record, needsCreate, err := s.grantRecord(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	var document []byte
+	if s.iam != nil {
+		document, err = iamPolicyDocument(buckets, prefix)
+		if err != nil {
+			return nil, iamRPCError(err, "preflight IAM policy")
+		}
+	}
+
 	for _, bucket := range buckets {
 		id := bucket.GetBucketId()
 		if err := s.client.HeadBucket(ctx, id); err != nil {
@@ -170,8 +197,18 @@ func (s *ProvisionerServer) DriverGrantBucketAccess(ctx context.Context, req *co
 		}
 	}
 
-	lock := s.lockAccount(accountID)
-	defer s.unlockAccount(accountID, lock)
+	if needsCreate {
+		if err := s.store.Create(ctx, record); err != nil {
+			return nil, stateRPCError(err)
+		}
+	}
+	if s.iam != nil {
+		key, secret, err := s.grantIAM(ctx, record, document)
+		if err != nil {
+			return nil, err
+		}
+		return s.accessResponse(buckets, key, secret), nil
+	}
 
 	secret, created, err := s.getOrCreateAccessSecret(ctx, accountID)
 	if err != nil {
@@ -179,7 +216,6 @@ func (s *ProvisionerServer) DriverGrantBucketAccess(ctx context.Context, req *co
 	}
 
 	persistedAny := false
-	granted := make([]*cosi.DriverGrantBucketAccessResponse_AccessGrantedBucket, 0, len(buckets))
 	for _, bucket := range buckets {
 		id := bucket.GetBucketId()
 		policy := policyForModes(bucket, prefix)
@@ -190,6 +226,21 @@ func (s *ProvisionerServer) DriverGrantBucketAccess(ctx context.Context, req *co
 			return nil, bucketRPCError(ctx, err, "set access statement", id)
 		}
 		persistedAny = persistedAny || len(policy.Actions) > 0 || policy.ListObjects
+	}
+	if record != nil && record.AccessKeyID != accountID {
+		// The legacy API can recover the secret; only the successful grant marker is needed here.
+		record.AccessKeyID = accountID
+		if err := s.store.Update(ctx, record); err != nil {
+			return nil, stateRPCError(err)
+		}
+	}
+	return s.accessResponse(buckets, accountID, secret), nil
+}
+
+func (s *ProvisionerServer) accessResponse(buckets []*cosi.DriverGrantBucketAccessRequest_AccessRequestedBucket, key, secret string) *cosi.DriverGrantBucketAccessResponse {
+	granted := make([]*cosi.DriverGrantBucketAccessResponse_AccessGrantedBucket, 0, len(buckets))
+	for _, bucket := range buckets {
+		id := bucket.GetBucketId()
 		granted = append(granted, &cosi.DriverGrantBucketAccessResponse_AccessGrantedBucket{
 			BucketId:   id,
 			BucketInfo: s.bucketInfo(id),
@@ -198,10 +249,10 @@ func (s *ProvisionerServer) DriverGrantBucketAccess(ctx context.Context, req *co
 	return &cosi.DriverGrantBucketAccessResponse{
 		Buckets: granted,
 		Credentials: &cosi.CredentialInfo{S3: &cosi.S3CredentialInfo{
-			AccessKeyId:     accountID,
+			AccessKeyId:     key,
 			AccessSecretKey: secret,
 		}},
-	}, nil
+	}
 }
 
 // DriverRevokeBucketAccess removes the account's policy statements before deleting the account.
@@ -240,6 +291,27 @@ func (s *ProvisionerServer) DriverRevokeBucketAccess(ctx context.Context, req *c
 	lock := s.lockAccount(accountID)
 	defer s.unlockAccount(accountID, lock)
 
+	if s.iam != nil {
+		if err := s.revokeIAM(ctx, accountID); err != nil {
+			return nil, err
+		}
+		return &cosi.DriverRevokeBucketAccessResponse{}, nil
+	}
+
+	record, err := s.storedGrant(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
+	if record != nil {
+		if record.IdentityMode != s.identityMode() {
+			return &cosi.DriverRevokeBucketAccessResponse{}, nil
+		}
+		bucketIDs = bucketIDs[:0]
+		for _, bucket := range record.Buckets {
+			bucketIDs = append(bucketIDs, bucket.BucketID)
+		}
+	}
+
 	account, err := s.client.GetUser(ctx, accountID)
 	absent := errors.Is(err, auth.ErrNoSuchUser)
 	if !absent {
@@ -261,6 +333,9 @@ func (s *ProvisionerServer) DriverRevokeBucketAccess(ctx context.Context, req *c
 		if err := s.client.DeleteUser(ctx, accountID); err != nil && !errors.Is(err, auth.ErrNoSuchUser) {
 			return nil, adminRPCError(err, "delete access account")
 		}
+	}
+	if err := s.deleteGrantRecord(ctx, accountID); err != nil {
+		return nil, err
 	}
 	return &cosi.DriverRevokeBucketAccessResponse{}, nil
 }

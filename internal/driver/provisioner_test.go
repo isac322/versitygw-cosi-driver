@@ -225,6 +225,40 @@ func TestDeleteAndRevokeParameterSize(t *testing.T) {
 	}
 }
 
+func TestGetBucketExpectedOwnerHeader(t *testing.T) {
+	t.Parallel()
+
+	var requests atomic.Int32
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.Method != http.MethodHead || r.URL.Path != "/test-bucket" {
+			t.Error("static import performed an unexpected request")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if r.Header.Get("X-Amz-Expected-Bucket-Owner") != "bucket-owner" {
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	t.Cleanup(backend.Close)
+	client := versitygw.NewClient(backend.URL, backend.URL, "admin", "test-secret")
+	server := NewProvisionerServer(client, backend.URL, "")
+	req := &cosi.DriverGetBucketRequest{BucketId: "test-bucket", Parameters: map[string]string{"expectedBucketOwner": "bucket-owner"}}
+	_, err := server.DriverGetBucket(t.Context(), req)
+	require.NoError(t, err)
+	req.Parameters["expectedBucketOwner"] = "wrong-owner"
+	_, err = server.DriverGetBucket(t.Context(), req)
+	require.Equal(t, codes.AlreadyExists, status.Code(err))
+	_, err = server.DriverCreateBucket(t.Context(), &cosi.DriverCreateBucketRequest{BucketId: req.GetBucketId(), Parameters: req.Parameters})
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	for _, invalid := range []string{"", " ", strings.Repeat("x", 4096)} {
+		req.Parameters["expectedBucketOwner"] = invalid
+		_, err = server.DriverGetBucket(t.Context(), req)
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
+	}
+	require.EqualValues(t, 2, requests.Load())
+}
+
 func TestAdminRPCErrorRedactsAccountData(t *testing.T) {
 	t.Parallel()
 

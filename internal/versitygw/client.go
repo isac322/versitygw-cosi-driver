@@ -137,7 +137,16 @@ func (c *Client) CreateBucket(ctx context.Context, name string) error {
 
 // HeadBucket checks whether a bucket exists without changing it.
 func (c *Client) HeadBucket(ctx context.Context, name string) error {
-	_, err := c.s3Client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String(name)})
+	return c.HeadBucketWithOwner(ctx, name, "")
+}
+
+// HeadBucketWithOwner optionally asserts the bucket's expected owner.
+func (c *Client) HeadBucketWithOwner(ctx context.Context, name, owner string) error {
+	input := &s3.HeadBucketInput{Bucket: aws.String(name)}
+	if owner != "" {
+		input.ExpectedBucketOwner = aws.String(owner)
+	}
+	_, err := c.s3Client.HeadBucket(ctx, input)
 	if err == nil {
 		return nil
 	}

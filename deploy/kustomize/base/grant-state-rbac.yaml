@@ -1,0 +1,21 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: versitygw-cosi-driver-grant-state
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "create", "update", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: versitygw-cosi-driver-grant-state
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: versitygw-cosi-driver-grant-state
+subjects:
+  - kind: ServiceAccount
+    name: versitygw-cosi-driver
+    namespace: default

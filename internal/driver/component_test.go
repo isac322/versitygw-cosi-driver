@@ -22,6 +22,7 @@ import (
 	cosi "sigs.k8s.io/container-object-storage-interface/proto"
 
 	"github.com/isac322/versitygw-cosi-driver/internal/driver"
+	"github.com/isac322/versitygw-cosi-driver/internal/state"
 	"github.com/isac322/versitygw-cosi-driver/internal/versitygw"
 )
 
@@ -567,6 +568,59 @@ func awaitAccessTestResult[T any](ctx context.Context, t *testing.T, completed <
 		var zero T
 		return zero
 	}
+}
+
+func TestLegacyGrantStoreRejectsChangedIntent(t *testing.T) {
+	t.Parallel()
+
+	policies := map[string]*atomic.Pointer[string]{
+		"/first-bucket":  new(atomic.Pointer[string]),
+		"/second-bucket": new(atomic.Pointer[string]),
+	}
+	gateway := newAccessBackend(t, func(w http.ResponseWriter, r *http.Request) {
+		if stored := policies[r.URL.Path]; stored != nil {
+			if r.Method == http.MethodDelete {
+				stored.Store(nil)
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			serveStoredPolicy(w, r, stored)
+		} else {
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}, nil)
+	client := versitygw.NewClient(gateway.endpoint, gateway.endpoint, "admin", "test-secret")
+	store := new(state.MemoryStore)
+	server := driver.NewProvisionerServerWithIdentity(client, gateway.endpoint, "", cosi.S3AddressingStyle_PATH, nil, store)
+	req := componentGrantRequest("second-bucket", "first-bucket")
+	req.Parameters = map[string]string{"objectPrefix": "allowed/"}
+	original, err := server.DriverGrantBucketAccess(t.Context(), req)
+	require.NoError(t, err)
+	req.Buckets[0], req.Buckets[1] = req.Buckets[1], req.Buckets[0]
+	replayed, err := server.DriverGrantBucketAccess(t.Context(), req)
+	require.NoError(t, err)
+	require.Condition(t, func() bool {
+		return original.GetCredentials().GetS3().GetAccessSecretKey() == replayed.GetCredentials().GetS3().GetAccessSecretKey()
+	}, "legacy replay issued a different secret")
+
+	requestCount := gateway.requests.Load()
+	req.Parameters["objectPrefix"] = "different/"
+	_, err = server.DriverGrantBucketAccess(t.Context(), req)
+	require.Equal(t, codes.AlreadyExists, status.Code(err))
+	req.Parameters["objectPrefix"] = "allowed/"
+	req.Buckets[0].ObjectDataAccessMode.Mode = cosi.AccessMode_READ_WRITE
+	_, err = server.DriverGrantBucketAccess(t.Context(), req)
+	require.Equal(t, codes.AlreadyExists, status.Code(err))
+	req.Buckets[0].ObjectDataAccessMode.Mode = cosi.AccessMode_READ_ONLY
+	req.Buckets = req.Buckets[:1]
+	_, err = server.DriverGrantBucketAccess(t.Context(), req)
+	require.Equal(t, codes.AlreadyExists, status.Code(err))
+	require.Equal(t, requestCount, gateway.requests.Load(), "conflicting replay reached the gateway")
+
+	_, err = server.DriverRevokeBucketAccess(t.Context(), componentRevokeRequest(req, "first-bucket", "second-bucket"))
+	require.NoError(t, err)
+	_, err = store.Get(t.Context(), req.GetAccountId())
+	require.ErrorIs(t, err, state.ErrNotFound)
 }
 
 type accessBackend struct {
