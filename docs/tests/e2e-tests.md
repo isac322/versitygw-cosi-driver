@@ -90,9 +90,8 @@ Each TC-E ID maps to one directory below `test/chainsaw/tests/` or
 - **TC-E-042** — An access reports a missing claim and provisions after the claim is created.
 - **TC-E-043** — The driver rejects unknown class parameters without creating a backend bucket.
 - **TC-E-044** — Claim deletion waits for a live access. Revoking it removes the
-  Secret and gateway user. Once the access is gone, the test adds and removes
-  the access-reference annotation to requeue the claim on COSI `07d69f3`. It
-  then verifies that the claim, Bucket object, and S3 bucket are gone.
+  Secret and gateway user, and the controller then deletes the claim, Bucket
+  object, and S3 bucket.
 
 ### Recovery (`recovery/tc-e-05*`)
 
@@ -118,8 +117,8 @@ Each TC-E ID maps to one directory below `test/chainsaw/tests/` or
 
 | Component | E2E pin |
 | --- | --- |
-| COSI CRDs | `objectstorage.k8s.io/v1alpha2` from upstream commit `07d69f3` |
-| COSI controller and sidecar | Staging tag `v20261214-controllerv0.2.0-rc1-397-g07d69f3` |
+| COSI CRDs | `objectstorage.k8s.io/v1alpha2` from upstream commit `bd88432` |
+| COSI controller and sidecar | Staging tag `v20261216-controllerv0.2.0-rc1-406-gbd88432` |
 | Kubernetes | v1.36.1 `kindest/node` image pinned by digest, with kind v0.32.0 |
 | VersityGW | `versity/versitygw:v1.12.0`, matching the integration test version |
 | Chainsaw | v0.2.15 |
