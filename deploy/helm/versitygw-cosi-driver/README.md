@@ -11,13 +11,13 @@ See the [project README](https://github.com/isac322/versitygw-cosi-driver) for a
 
 - Kubernetes 1.32+ for the CEL format library
 - Helm 3.x or later
-- The [experimental COSI v1alpha2 CRDs and controller](https://github.com/isac322/versitygw-cosi-driver/blob/app-v0.8.0-rc.1/README.md#1-install-the-cosi-crds-and-controller), pinned to upstream commit `bd88432`
+- The [experimental COSI v1alpha2 CRDs and controller](https://github.com/isac322/versitygw-cosi-driver/blob/master/README.md#1-install-the-cosi-crds-and-controller), pinned to upstream commit `bd88432`
 - A running [VersityGW](https://github.com/versity/versitygw) instance with IAM and Admin API enabled
 - An admin credentials Secret in the target namespace
 
 ## Installing the Chart
 
-This chart supports COSI v1alpha2 only. Do not upgrade a previous API installation in place; see the [migration guide](https://github.com/isac322/versitygw-cosi-driver/blob/app-v0.8.0-rc.1/README.md#migrating-from-v1alpha1).
+This chart supports COSI v1alpha2 only. Do not upgrade a previous API installation in place; see the [migration guide](https://github.com/isac322/versitygw-cosi-driver/blob/master/README.md#migrating-from-v1alpha1).
 
 Install the pinned CRDs and controller first. If your VersityGW Helm release is named `versitygw`, point the driver at the credentials Secret created by that chart:
 
@@ -39,7 +39,7 @@ Sidecar leader election is off by default. If you add `--leader-elect` to `sidec
 
 For dynamic provisioning, the Kubernetes `Bucket` and S3 bucket are both named `bc-<claimUID>`. Look up the Kubernetes object using `BucketClaim.status.boundBucketName` and the S3 name using `Bucket.status.bucketID`.
 
-To use an existing S3 bucket, set `Bucket.spec.existingBucketID` to its S3 name, and set `BucketClaim.spec.existingBucketName` to the Kubernetes `Bucket` name. The [static import example](https://github.com/isac322/versitygw-cosi-driver/blob/app-v0.8.0-rc.1/README.md#migrating-from-v1alpha1) shows both resources.
+To use an existing S3 bucket, set `Bucket.spec.existingBucketID` to its S3 name, and set `BucketClaim.spec.existingBucketName` to the Kubernetes `Bucket` name. The [static import example](https://github.com/isac322/versitygw-cosi-driver/blob/master/README.md#migrating-from-v1alpha1) shows both resources.
 
 ## Uninstalling the Chart
 

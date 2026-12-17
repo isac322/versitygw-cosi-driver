@@ -74,7 +74,7 @@ func TestDeploymentManifests(t *testing.T) {
 			args:           []string{"kustomize", "../../deploy/kustomize/default"},
 			deletionPolicy: "Delete",
 			multiBucket:    "MultipleBuckets",
-			driverImage:    "ghcr.io/isac322/versitygw-cosi-driver:0.8.0-rc.1",
+			driverImage:    "ghcr.io/isac322/versitygw-cosi-driver:0.8.0-rc.2",
 		},
 	}
 

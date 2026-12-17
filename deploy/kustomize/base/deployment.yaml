@@ -26,7 +26,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: driver
-          image: ghcr.io/isac322/versitygw-cosi-driver:0.8.0-rc.1
+          image: ghcr.io/isac322/versitygw-cosi-driver:0.8.0-rc.2
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false

@@ -67,6 +67,8 @@ helm install versitygw-cosi-driver \
   --version 0.6.0-rc.1 \
   --namespace default \
   --set driver.name=versitygw.cosi.dev \
+  --set image.tag=0.8.0-rc.2 \
+  --set sidecar.image.tag=v20261216-controllerv0.2.0-rc1-406-gbd88432 \
   --set versitygw.credentials.secretName=versitygw-versitygw-credentials
 ```
 
@@ -81,7 +83,7 @@ kubectl create secret generic versitygw-root-credentials -n default \
   --from-file=rootAccessKeyId=/path/to/root-access-key \
   --from-file=rootSecretAccessKey=/path/to/root-secret-key
 
-kubectl apply -n default -k 'https://github.com/isac322/versitygw-cosi-driver/deploy/kustomize/default?ref=app-v0.8.0-rc.1'
+kubectl apply -n default -k 'https://github.com/isac322/versitygw-cosi-driver/deploy/kustomize/default?ref=master'
 ```
 
 Use an overlay to change the endpoints or the Secret reference.
