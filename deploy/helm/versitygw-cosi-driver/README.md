@@ -24,10 +24,8 @@ Install the pinned CRDs and controller first. If your VersityGW Helm release is 
 ```bash
 helm install versitygw-cosi-driver \
   oci://ghcr.io/isac322/charts/versitygw-cosi-driver \
-  --version 0.6.0-rc.1 \
+  --version 0.6.0-rc.2 \
   --set driver.name=versitygw.cosi.dev \
-  --set driver.image.tag=0.8.0-rc.2 \
-  --set sidecar.image.tag=v20261216-controllerv0.2.0-rc1-406-gbd88432 \
   --set versitygw.credentials.secretName=versitygw-versitygw-credentials
 ```
 
