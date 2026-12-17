@@ -11,7 +11,7 @@ See the [project README](https://github.com/isac322/versitygw-cosi-driver) for a
 
 - Kubernetes 1.32+ for the CEL format library
 - Helm 3.x or later
-- The [experimental COSI v1alpha2 CRDs and controller](https://github.com/isac322/versitygw-cosi-driver/blob/app-v0.8.0-rc.1/README.md#1-install-the-cosi-crds-and-controller), pinned to upstream commit `07d69f3`
+- The [experimental COSI v1alpha2 CRDs and controller](https://github.com/isac322/versitygw-cosi-driver/blob/app-v0.8.0-rc.1/README.md#1-install-the-cosi-crds-and-controller), pinned to upstream commit `bd88432`
 - A running [VersityGW](https://github.com/versity/versitygw) instance with IAM and Admin API enabled
 - An admin credentials Secret in the target namespace
 
@@ -62,7 +62,7 @@ Uninstalling removes the chart-managed classes. It does not remove user-created 
 | `driver.resources` | object | `{}` | Resource requests/limits for driver container |
 | `driver.securityContext` | object | see `values.yaml` | Security context for driver container |
 | `sidecar.image.repository` | string | `gcr.io/k8s-staging-sig-storage/objectstorage-sidecar` | COSI staging sidecar image |
-| `sidecar.image.tag` | string | `v20261214-controllerv0.2.0-rc1-397-g07d69f3` | Sidecar image tag |
+| `sidecar.image.tag` | string | `v20261216-controllerv0.2.0-rc1-406-gbd88432` | Sidecar image tag |
 | `sidecar.extraArgs` | list | `[]` | Extra sidecar arguments (e.g. `["--zap-log-level=debug"]`) |
 | `sidecar.resources` | object | `{}` | Resource requests/limits for sidecar container |
 | `sidecar.securityContext` | object | see `values.yaml` | Security context for sidecar container |

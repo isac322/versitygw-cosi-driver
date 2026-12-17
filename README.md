@@ -10,7 +10,7 @@
 
 This driver implements COSI for [VersityGW](https://github.com/versity/versitygw), an open-source S3-compatible gateway that can front POSIX filesystems, Ceph, and other backends. If you're running VersityGW and want to manage buckets and per-app credentials through Kubernetes CRs instead of scripts or Terraform, this is the glue.
 
-> **Experimental:** This driver supports COSI `v1alpha2` only. Upstream has not released `v1alpha2`; the controller and sidecar use staging images built from commit [`07d69f3`](https://github.com/kubernetes-sigs/container-object-storage-interface/commit/07d69f32f25c36f3cc3b732212ae87b653231e59).
+> **Experimental:** This driver supports COSI `v1alpha2` only. Upstream has not released `v1alpha2`; the controller and sidecar use staging images built from commit [`bd88432`](https://github.com/kubernetes-sigs/container-object-storage-interface/commit/bd884325200d7ae169a6606649edb22bd95e038c).
 
 ## What it does
 
@@ -23,9 +23,9 @@ Deleting a `BucketAccess` revokes that user's credentials. To rotate credentials
 | Component | Versions |
 |-----------|----------|
 | Kubernetes | 1.32+ for the [CEL format library](https://kubernetes.io/docs/reference/using-api/cel/#kubernetes-format-library); the E2E suite targets kind `v1.36.1` |
-| COSI CRDs | `objectstorage.k8s.io/v1alpha2` from `07d69f3` |
-| COSI controller | `gcr.io/k8s-staging-sig-storage/objectstorage-controller:v20261214-controllerv0.2.0-rc1-397-g07d69f3` |
-| COSI sidecar | `gcr.io/k8s-staging-sig-storage/objectstorage-sidecar:v20261214-controllerv0.2.0-rc1-397-g07d69f3` |
+| COSI CRDs | `objectstorage.k8s.io/v1alpha2` from `bd88432` |
+| COSI controller | `gcr.io/k8s-staging-sig-storage/objectstorage-controller:v20261216-controllerv0.2.0-rc1-406-gbd88432` |
+| COSI sidecar | `gcr.io/k8s-staging-sig-storage/objectstorage-sidecar:v20261216-controllerv0.2.0-rc1-406-gbd88432` |
 | VersityGW | v1.12.0 is the integration test target; IAM and Admin API must be enabled |
 | Helm | 3.x or later (for Helm installs) |
 
@@ -35,12 +35,12 @@ You need a running VersityGW instance with IAM enabled (`--iam-dir`) and the Adm
 
 ### 1. Install the COSI CRDs and controller
 
-Use a cluster without an existing COSI installation. These manifests contain the upstream CRDs and controller from `07d69f3`, with the controller image set to the matching staging build.
+Use a cluster without an existing COSI installation. These manifests contain the upstream CRDs and controller from `bd88432`, with the controller image set to the matching staging build.
 
 ```bash
-COSI_BOOTSTRAP=https://raw.githubusercontent.com/isac322/versitygw-cosi-driver/app-v0.8.0-rc.1/test/chainsaw/bootstrap
+COSI_BOOTSTRAP=https://raw.githubusercontent.com/isac322/versitygw-cosi-driver/master/test/chainsaw/bootstrap
 
-kubectl apply --server-side -f "$COSI_BOOTSTRAP/cosi-v1alpha2-07d69f3-crds.yaml"
+kubectl apply --server-side -f "$COSI_BOOTSTRAP/cosi-v1alpha2-bd88432-crds.yaml"
 kubectl wait --for=condition=Established --timeout=60s \
   crd/bucketaccessclasses.objectstorage.k8s.io \
   crd/bucketaccesses.objectstorage.k8s.io \
@@ -48,7 +48,7 @@ kubectl wait --for=condition=Established --timeout=60s \
   crd/bucketclasses.objectstorage.k8s.io \
   crd/buckets.objectstorage.k8s.io
 
-kubectl apply -f "$COSI_BOOTSTRAP/cosi-v1alpha2-07d69f3-controller.yaml"
+kubectl apply -f "$COSI_BOOTSTRAP/cosi-v1alpha2-bd88432-controller.yaml"
 kubectl rollout status deployment/container-object-storage-controller \
   -n container-object-storage-system --timeout=120s
 ```
@@ -368,23 +368,6 @@ VersityGW needs IAM enabled. Pass `--iam-dir` when starting VersityGW, or set `i
 **Access denied after granting:**
 Check that the grant is `Provisioned=True` and that its access modes cover the operation. If the grant has not provisioned, check its conditions and the driver's admin credentials.
 
-## Known issues
-
-With COSI controller commit `07d69f3`, deleting a `BucketClaim` while a
-`BucketAccess` still references it can leave the claim `Terminating` after
-the access is gone. Once all referencing `BucketAccess` objects are gone,
-add and remove the controller's access-reference annotation to requeue the
-claim. Set `namespace` and `claim` to the affected claim's namespace and name:
-
-```bash
-kubectl annotate -n "$namespace" "bucketclaim/$claim" \
-  objectstorage.k8s.io/has-bucketaccess-references= --overwrite &&
-kubectl annotate -n "$namespace" "bucketclaim/$claim" \
-  objectstorage.k8s.io/has-bucketaccess-references-
-```
-
-Leave the claim's finalizers in place.
-
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, testing, and PR guidelines.
@@ -392,7 +375,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, testing, and PR gu
 ## Related Projects
 
 - [VersityGW](https://github.com/versity/versitygw) - S3-compatible gateway for POSIX, Ceph, and other backends
-- [COSI Specification](https://github.com/kubernetes-sigs/container-object-storage-interface/tree/07d69f32f25c36f3cc3b732212ae87b653231e59/proto) - Container Object Storage Interface spec (proto)
+- [COSI Specification](https://github.com/kubernetes-sigs/container-object-storage-interface/tree/bd884325200d7ae169a6606649edb22bd95e038c/proto) - Container Object Storage Interface spec (proto)
 - [COSI Controller](https://github.com/kubernetes-sigs/container-object-storage-interface) - Reference COSI controller
 
 ## Adopters

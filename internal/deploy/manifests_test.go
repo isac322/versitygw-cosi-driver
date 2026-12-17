@@ -17,7 +17,7 @@ const (
 	driverName   = "versitygw.cosi.dev"
 	cosiVersion  = "objectstorage.k8s.io/v1alpha2"
 	sidecarImage = "gcr.io/k8s-staging-sig-storage/objectstorage-sidecar:" +
-		"v20261214-controllerv0.2.0-rc1-397-g07d69f3"
+		"v20261216-controllerv0.2.0-rc1-406-gbd88432"
 )
 
 func TestDeploymentManifests(t *testing.T) {

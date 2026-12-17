@@ -8,8 +8,8 @@ if (( $# != 0 && $# != 2 )); then
   exit 2
 fi
 
-COSI_SHA="${1:-07d69f32f25c36f3cc3b732212ae87b653231e59}"
-IMAGE_TAG="${2:-v20261214-controllerv0.2.0-rc1-397-g07d69f3}"
+COSI_SHA="${1:-bd884325200d7ae169a6606649edb22bd95e038c}"
+IMAGE_TAG="${2:-v20261216-controllerv0.2.0-rc1-406-gbd88432}"
 if [[ ! "$COSI_SHA" =~ ^[0-9a-f]{40}$ || ! "$IMAGE_TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
   echo "Expected a full upstream commit SHA and a controller image tag." >&2
   exit 2

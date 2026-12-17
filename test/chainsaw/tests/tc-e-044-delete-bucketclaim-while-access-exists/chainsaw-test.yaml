@@ -215,30 +215,6 @@ spec:
                 name: user-removed
               status:
                 succeeded: 1
-        # Work around a COSI 07d69f3 bug: the access controller removes the
-        # claim marker before the access finalizer (controller/pkg/reconciler/bucketaccess.go:285-302).
-        # The claim reconcile can still see the terminating access and return
-        # without retrying (controller/pkg/reconciler/bucketclaim.go:376-394).
-        # Now that the sole access is gone, replay the marker removal watched
-        # by internal/predicate/predicate.go:241-277. Leave finalizers intact.
-        - script:
-            content: |
-              set -eu
-              claim=$(kubectl get bucketclaim claim -n "$NAMESPACE" --ignore-not-found -o name)
-              [ -n "$claim" ] || exit 0
-
-              marker=objectstorage.k8s.io/has-bucketaccess-references
-              if kubectl annotate -n "$NAMESPACE" "$claim" "$marker=" --overwrite &&
-                 kubectl annotate -n "$NAMESPACE" "$claim" "$marker-"; then
-                exit 0
-              fi
-
-              # Normal reconciliation may have finished during the nudge.
-              remaining=$(kubectl get "$claim" -n "$NAMESPACE" --ignore-not-found -o name)
-              test -z "$remaining"
-            env:
-              - name: NAMESPACE
-                value: ($namespace)
         - error:
             resource:
               apiVersion: objectstorage.k8s.io/v1alpha2
