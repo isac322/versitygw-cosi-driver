@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Updated the pinned COSI `v1alpha2` controller and sidecar staging images to
+  commit `bd88432` (`v20261216-controllerv0.2.0-rc1-406-gbd88432`), which
+  includes the upstream `BucketClaim` deletion requeue fix (COSI PR #471).
+  Removed the `BucketClaim` annotation workaround from E2E tests and the README.
+
 ## [0.8.0-rc.2] - 2026-12-17
 
 ### Added

@@ -47,7 +47,7 @@ reference as `VERIFIER_SRC` when running setup.
 
 Run `./test/chainsaw/bootstrap/cosi-controller-regen.sh` with kubectl
 (Kustomize v5.8.1) and access to GitHub. With no arguments, it reproduces the
-bundles for commit `07d69f3`. To change the pin, pass the full upstream SHA
+bundles for commit `bd88432`. To change the pin, pass the full upstream SHA
 and the matching controller image tag:
 
 ```text

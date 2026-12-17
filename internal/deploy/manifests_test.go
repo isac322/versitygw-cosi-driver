@@ -17,7 +17,7 @@ const (
 	driverName   = "versitygw.cosi.dev"
 	cosiVersion  = "objectstorage.k8s.io/v1alpha2"
 	sidecarImage = "gcr.io/k8s-staging-sig-storage/objectstorage-sidecar:" +
-		"v20261214-controllerv0.2.0-rc1-397-g07d69f3"
+		"v20261216-controllerv0.2.0-rc1-406-gbd88432"
 )
 
 func TestDeploymentManifests(t *testing.T) {
@@ -74,7 +74,7 @@ func TestDeploymentManifests(t *testing.T) {
 			args:           []string{"kustomize", "../../deploy/kustomize/default"},
 			deletionPolicy: "Delete",
 			multiBucket:    "MultipleBuckets",
-			driverImage:    "ghcr.io/isac322/versitygw-cosi-driver:0.8.0-rc.1",
+			driverImage:    "ghcr.io/isac322/versitygw-cosi-driver:0.8.0-rc.2",
 		},
 	}
 
