@@ -21,10 +21,10 @@ annotations:
   artifacthub.io/prerelease: "true"
   artifacthub.io/changes: |
     - kind: changed
-      description: Driver image updated to 0.8.0-rc.2 and upstream COSI v1alpha2 staging sidecar updated to commit bd88432 (v20261216-controllerv0.2.0-rc1-406-gbd88432, including COSI PR #471).
+      description: "Driver image updated to 0.8.0-rc.2 and upstream COSI v1alpha2 staging sidecar updated to commit bd88432 (v20261216-controllerv0.2.0-rc1-406-gbd88432, including COSI PR #471)."
     - kind: added
       description: versitygw.s3AdvertisedEndpoint and versitygw.s3AddressingStyle values for configuring a separate workload S3 endpoint and addressing style.
     - kind: added
-      description: versitygw.identityMode and versitygw.grantStateSecretPrefix values with namespaced Secret RBAC for VersityGW standalone IAM mode and grant state persistence.
+      description: versitygw.identityMode, versitygw.iamEndpoint, versitygw.iamCredentials, and driver.stateNamespace values with namespaced Secret RBAC for VersityGW standalone IAM mode and grant state persistence.
     - kind: fixed
       description: Pass the same COSI_ENDPOINT environment variable to both the driver and sidecar containers.
