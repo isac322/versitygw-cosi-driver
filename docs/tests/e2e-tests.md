@@ -87,7 +87,7 @@ Each TC-E ID maps to one directory below `test/chainsaw/tests/` or
 - **TC-E-041** — The driver rejects `ServiceAccount` authentication. The access
   reports `Provisioned=False` with reason `NonRetryableDriverError`; the
   reserved Secret contains no credentials.
-- **TC-E-042** — An access reports a missing claim and provisions after the claim is created.
+- **TC-E-042** — An access waits unprovisioned for a missing claim and provisions after the claim is created.
 - **TC-E-043** — The driver rejects unknown class parameters without creating a backend bucket.
 - **TC-E-044** — Claim deletion waits for a live access. Revoking it removes the
   Secret and gateway user, and the controller then deletes the claim, Bucket
